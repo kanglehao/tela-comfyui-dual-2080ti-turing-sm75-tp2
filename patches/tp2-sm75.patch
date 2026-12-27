@@ -1,0 +1,4192 @@
+# tela TP2 sm75 patch — incremental diff against upstream v0.5.26# Dual RTX 2080 Ti 22GB tensor-parallel (TP2), Turing sm75, int8 convrot# Apply in upstream tela source root: patch -p1 < patches/tp2-sm75.patch--- a/native/CMakeLists.txt
++++ b/native/CMakeLists.txt
+@@ -315,12 +315,14 @@
+   src/models/h3/ref_lora.cpp
+   src/models/h3/step_head.cpp
+   src/models/h3/dit.cpp
++  src/models/h3/dit_tp.cpp
+   src/models/h3/dit_branch.cpp
+   src/models/h3/dit_graph.cpp
+   src/models/h3/dit_liteca.cpp
+   src/models/h3/dit_quantize.cpp
+   src/models/h3/dit_weights.cpp
+   src/models/h3/dit_sampler.cpp
++  src/models/h3/mgpu.cpp
+   src/models/h3/dit_spectral.cpp
+   src/models/h3/dit_windowed.cpp
+   src/models/h3/dwd_head.cpp
+@@ -1010,3 +1012,48 @@
+   tela_add_test(l1 wan_vae_parity tests/l1/wan_vae_parity.cpp tela_wan_vae)
+   tela_add_test(l1 h3_latent_upscaler_parity tests/l1/latent_upscaler_parity.cpp tela_h3_latent_upscaler)
+ endif()
++
++
++# [TP_PROBE_TARGET]
++add_executable(mlp_tp_probe
++  apps/probe/mlp_tp_probe.cpp
++  apps/probe/tp_probe_kernels.cu
++)
++target_include_directories(mlp_tp_probe PRIVATE src apps/probe ${CMAKE_CURRENT_BINARY_DIR}/generated)
++target_include_directories(mlp_tp_probe SYSTEM PRIVATE third_party third_party/cutlass/include)
++target_compile_definitions(mlp_tp_probe PRIVATE TELA_STATIC)
++target_link_libraries(mlp_tp_probe PRIVATE tela_nn tela_kernels tela_lora tela_core CUDA::cudart)
++set_target_properties(mlp_tp_probe PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
++
++
++# [TP_C2_PROBE_TARGET]
++add_executable(c2_probe
++  apps/probe/c2_probe.cpp
++  apps/probe/tp_probe_kernels.cu
++)
++target_include_directories(c2_probe PRIVATE src apps/probe ${CMAKE_CURRENT_BINARY_DIR}/generated)
++target_include_directories(c2_probe SYSTEM PRIVATE third_party third_party/cutlass/include)
++target_compile_definitions(c2_probe PRIVATE TELA_STATIC)
++target_link_libraries(c2_probe PRIVATE tela_nn tela_kernels tela_lora tela_core CUDA::cudart)
++set_target_properties(c2_probe PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
++
++# [TP_C2_COMM_BENCH_TARGET]
++add_executable(c2_comm_bench
++  apps/probe/c2_comm_bench.cu
++)
++target_include_directories(c2_comm_bench PRIVATE apps/probe ${CMAKE_CURRENT_BINARY_DIR}/generated)
++target_include_directories(c2_comm_bench SYSTEM PRIVATE third_party)
++target_link_libraries(c2_comm_bench PRIVATE CUDA::cudart)
++set_target_properties(c2_comm_bench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
++
++
++# [TP_C2_TP_PROBE_TARGET]
++add_executable(c2_tp_probe
++  apps/probe/c2_tp_probe.cpp
++  apps/probe/tp_probe_kernels.cu
++)
++target_include_directories(c2_tp_probe PRIVATE src apps/probe ${CMAKE_CURRENT_BINARY_DIR}/generated)
++target_include_directories(c2_tp_probe SYSTEM PRIVATE third_party third_party/cutlass/include)
++target_compile_definitions(c2_tp_probe PRIVATE TELA_STATIC)
++target_link_libraries(c2_tp_probe PRIVATE tela_nn tela_kernels tela_lora tela_core CUDA::cudart)
++set_target_properties(c2_tp_probe PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+--- a/native/src/models/h3/dit.cpp
++++ b/native/src/models/h3/dit.cpp
+@@ -1,4 +1,5 @@
+ #include "models/h3/dit_graph.h"
++#include "models/h3/mgpu.h"
+ #include "models/h3/dit.h"
+ #include "models/h3/dit_liteca.h"
+ #include "models/h3/adaln_prune.h"
+@@ -7,6 +8,7 @@
+ #include "models/h3/qkv.h"
+ #include "models/h3/dit_sampler.h"
+ #include "models/h3/dit_sampler_internal.h"
++#include "models/h3/dit_tp.h"
+ 
+ #include "core/check.h"
+ #include "core/duty.h"
+@@ -32,6 +34,13 @@
+ #include <string>
+ #include <utility>
+ #include <vector>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <set>
++#include "nlohmann/json.hpp"
+ 
+ namespace tela::model {
+ namespace {
+@@ -542,6 +551,19 @@
+ void run_dit_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
+                     float sigma, const Modulation& mod, const plan::Settings& attention, cudaStream_t stream,
+                     std::uint64_t skip_block_mask = 0, LiteCaPass* liteca = nullptr) {
++  if (model.tp) {
++    tp_run_blocks(model, request, view, eval_idx, eval_count, sigma, mod, attention, stream);
++    return;
++  }
++  if (mgpu_debug_reference_enabled()) {
++    mgpu_run_debug_single(model, request, view, eval_idx, eval_count, mod, attention, stream);
++    return;
++  }
++  if (model.mgpu_device2 >= 0) {
++    mgpu_run_blocks(model, request, view, eval_idx, eval_count, sigma, mod, attention, stream, skip_block_mask,
++                    static_cast<const void*>(liteca));
++    return;
++  }
+   struct EagerCtx {
+     Model* model;
+     const Request* request;
+@@ -1027,14 +1049,39 @@
+ 
+ namespace {
+ 
++// [TP_PROJ_CAPTURE_HOOK]
++#include "models/h3/dit_capture_hook.inc"
++
+ void run_block_impl(Model& model, const Block& block_in, const plan::Position& at, const Modulation& mod,
+                     const plan::Settings& attention, __nv_bfloat16* h, cudaStream_t stream,
+                     const layout::Layout* h3_layout, Ring* linear_ring, int linear_p_base, LiteCaPass* liteca) {
++// [TP_PROJ_BLOCK_TIME]
++  static std::vector<std::pair<cudaEvent_t, cudaEvent_t>> s_tp_blk_evs;
++  static bool s_tp_blk_init = false, s_tp_blk_on = false;
++  if (!s_tp_blk_init) {
++    s_tp_blk_init = true;
++    s_tp_blk_on = std::getenv("TELA_TP_MLP_TIMING") != nullptr;
++    if (s_tp_blk_on) {
++      s_tp_blk_evs.resize(65536, {nullptr, nullptr});
++      for (auto& pr : s_tp_blk_evs) {
++        cudaEventCreateWithFlags(&pr.first, cudaEventDefault);
++        cudaEventCreateWithFlags(&pr.second, cudaEventDefault);
++      }
++    }
++  }
++  static std::size_t s_tp_blk_used = 0;
++  std::size_t tp_blk_slot = 0;
++  if (s_tp_blk_on && s_tp_blk_used < s_tp_blk_evs.size()) {
++    tp_blk_slot = s_tp_blk_used++;
++    cudaEventRecord(s_tp_blk_evs[tp_blk_slot].first, stream);
++  }
++
+   Buffers& b = model.buffers;
+   const Weights& w = model.weights;
+   const gpu::Precision& precision = model.profile.precision;
+   const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h, stream);
+   const int n = rows.active_rows;
++  if (tp3_g1_capture_active()) tp3_g1_before_block(model, at.step, at.block, n, stream);
+   const int count = b.use_step_staging ? b.range_count : count_ranges(mod, n);
+   const int num_timesteps = b.use_step_staging ? b.timesteps : int(mod.timesteps.size());
+   const int ref_begin = h3_layout ? h3_layout->ref_video_begin : 0;
+@@ -1106,6 +1153,8 @@
+   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
+                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
+                                   .post_needs_input = false};
++  tp_cap_attn_pre(model, at.block, at.step, rows, h, table, ranges, row_mod, count, block, attention,
++                  at.layout->rows, eps, stream);
+   {
+     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
+     if (b.qkv_chunk > 0 && fused_quant)
+@@ -1114,6 +1163,7 @@
+       run_full_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
+   }
+   g0.release();
++  tp_cap_attn_post(model, at.block, at.step, rows, b.attn, stream);
+ 
+   const bool fuse_gate = should_fuse_gate(model.profile) && (liteca == nullptr);
+   const perf::OffReason gate_off = !fused_quant ? nn::k_off_bf16
+@@ -1161,6 +1211,42 @@
+                                  .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end};
+     perf::Range nvtx_lin("linear");
+     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
++    TpCapCall tp_cap_call = tp_cap_pre(model, at.block, at.step, mlp, norm2, mlp_gate, n, fuse_gate,
++                                      ref_active, liteca != nullptr, b.swiglu_chunk, stream);
++    if ((std::getenv("TELA_TP_CAPTURE_DIR") != nullptr || std::getenv("TELA_TP_BRANCH_LOG") != nullptr) &&
++        (at.block == 0 || at.block == 24 || at.block == 25 || at.block == 49) && at.step < 8) {
++      static std::set<std::string> s_ctx_seen;
++      std::string ck = std::to_string(at.block) + "_" + std::to_string(at.step);
++      if (s_ctx_seen.insert(ck).second) {
++        std::fprintf(stderr,
++            "[tp:block_ctx] block=%d step=%d n=%d layout_rows=%d ref_active=%d fuse_gate=%d "
++            "post_fc1=%d post_fc2=%d block_tap=%d norm2_fuse_q=%d gate_ranged=%d swiglu_chunk=%d mgpu_dev2=%d\n",
++            at.block, at.step, n, h3_layout ? h3_layout->rows : -1, int(ref_active), int(fuse_gate),
++            int(mlp_hooks.post_fc1_pre_act != nullptr), int(mlp_hooks.post_fc2 != nullptr),
++            int(block_tap.active()), int(norm2.can_fuse_quant()), int(mlp_gate.is_ranged()), b.swiglu_chunk,
++            model.mgpu_device2);
++      }
++    }
++    static std::vector<std::pair<cudaEvent_t, cudaEvent_t>> s_mlp_evs;
++    static bool s_mlp_timing_init = false, s_mlp_timing_on = false;
++    if (!s_mlp_timing_init) {
++      s_mlp_timing_init = true;
++      s_mlp_timing_on = std::getenv("TELA_TP_MLP_TIMING") != nullptr;
++      if (s_mlp_timing_on) {
++        s_mlp_evs.resize(65536, {nullptr, nullptr});
++        for (auto& pr : s_mlp_evs) {
++          cudaEventCreateWithFlags(&pr.first, cudaEventDefault);
++          cudaEventCreateWithFlags(&pr.second, cudaEventDefault);
++        }
++      }
++    }
++    static std::size_t s_mlp_ev_used = 0, s_mlp_ev_done = 0;
++    static double s_mlp_ms_sum = 0.0, s_blk_ms_sum = 0.0;
++    std::size_t mlp_ev_idx = 0;
++    if (s_mlp_timing_on && s_mlp_ev_used < s_mlp_evs.size()) {
++      mlp_ev_idx = s_mlp_ev_used++;
++      cudaEventRecord(s_mlp_evs[mlp_ev_idx].first, stream);
++    }
+     if (fuse_gate) {
+       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
+     } else {
+@@ -1171,9 +1257,43 @@
+         nn::add_gated(mc, mlp_gate, y_t);
+       }
+     }
++    if (s_mlp_timing_on && mlp_ev_idx < s_mlp_evs.size()) {
++      cudaEventRecord(s_mlp_evs[mlp_ev_idx].second, stream);
++      if (s_tp_blk_on && tp_blk_slot < s_tp_blk_evs.size()) {
++        cudaEventRecord(s_tp_blk_evs[tp_blk_slot].second, stream);
++      }
++      if (at.block == block_count - 1) {
++        cudaEventSynchronize(s_mlp_evs[mlp_ev_idx].second);
++        std::size_t lo = (s_mlp_ev_done < mlp_ev_idx) ? mlp_ev_idx : s_mlp_ev_done;
++        while (s_mlp_ev_done < lo) ++s_mlp_ev_done;
++        // Sum all completed MLP pairs [0, s_mlp_ev_used) and matching block pairs [0, tp_blk_used_sum)
++        static std::size_t s_done_cum = 0;
++        while (s_done_cum < s_mlp_ev_used) {
++          float m_ms = 0.f, b_ms = 0.f;
++          cudaEventElapsedTime(&m_ms, s_mlp_evs[s_done_cum].first, s_mlp_evs[s_done_cum].second);
++          s_mlp_ms_sum += m_ms;
++          if (s_done_cum < s_tp_blk_used) {
++            cudaEventElapsedTime(&b_ms, s_tp_blk_evs[s_done_cum].first, s_tp_blk_evs[s_done_cum].second);
++            s_blk_ms_sum += b_ms;
++          }
++          ++s_done_cum;
++        }
++        s_mlp_ev_done = s_done_cum;
++        const double cnt = double(std::max<std::size_t>(s_done_cum, 1));
++        const double f_mlp = (s_blk_ms_sum > 0.0) ? (s_mlp_ms_sum / s_blk_ms_sum) : 0.0;
++        std::fprintf(stderr,
++            "[tp:mlp_time] blocks_done=%zu mlp_ms_sum=%.3f mean_block_mlp_ms=%.4f block_ms_sum=%.3f "
++            "mean_block_total_ms=%.4f f_mlp=%.4f\n",
++            s_done_cum, s_mlp_ms_sum, s_mlp_ms_sum / cnt, s_blk_ms_sum, s_blk_ms_sum / cnt, f_mlp);
++        std::fflush(stderr);
++      }
++    }
++    tp_cap_post(tp_cap_call, mlp_gate.h.data, stream);
+     g23.release();
+   }
+   if (ref_active) model.ref_lora->release(at.block, stream);
++  if (tp3_g1_capture_active()) tp3_g1_after_block(model, at.step, at.steps, at.block, n, stream);
++  tp_cap_maybe_exit();
+ }
+ 
+ }
+--- a/native/src/models/h3/dit.h
++++ b/native/src/models/h3/dit.h
+@@ -302,6 +302,9 @@
+                      int video_t, int video_h, int video_w, double step_ms, cudaStream_t stream) = nullptr;
+ };
+ 
++struct MgGpuRuntime;
++struct TpRuntime;
++
+ struct Model {
+   gpu::Profile profile;
+   Heap heap;
+@@ -324,6 +327,10 @@
+   std::unique_ptr<liteca::Cache> liteca_cache;
+   std::atomic<std::uint64_t> heap_parks{0};
+   std::unique_ptr<ControlNet> controlnet;
++  int mgpu_device2 = -1;
++  int mgpu_split_block = 25;
++  std::shared_ptr<MgGpuRuntime> mgpu;
++  std::unique_ptr<TpRuntime> tp;
+ 
+   Model();
+   ~Model();
+@@ -403,6 +410,7 @@
+ 
+ void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+              cudaStream_t stream = nullptr);
++void prepare_mgpu_companion(Model& model, const Request& request, const plan::Settings& attention, const H3Mode& mode, cudaStream_t stream);
+ 
+ struct Modulation {
+   std::vector<float> timesteps;
+--- a/native/src/models/h3/dit_graph.cpp
++++ b/native/src/models/h3/dit_graph.cpp
+@@ -1,4 +1,5 @@
+ #include "models/h3/dit_graph.h"
++#include "models/h3/dit_tp.h"
+ #include "models/h3/controlnet.h"
+ #include "models/h3/dit_liteca.h"
+ 
+--- a/native/src/models/h3/dit_sampler.cpp
++++ b/native/src/models/h3/dit_sampler.cpp
+@@ -1,5 +1,7 @@
+ #include "models/h3/dit_sampler_internal.h"
++#include <cstdlib>
+ #include "models/h3/controlnet.h"
++#include "models/h3/dit_tp.h"
+ 
+ #include "core/bump.h"
+ #include "core/check.h"
+@@ -806,9 +808,19 @@
+ 
+ void layout_dit_slots(const Model& model, const DitShape& s, const Request* request, const plan::Settings& attention,
+                       const H3Mode& mode, Buffers& b, plan::StepCacheState& step_cache, Slots& slots) {
+-  const plan::Settings mode_attn = apply_skip_reuse(attention, mode.skip_reuse);
++  H3Mode eff_mode = mode;
++  if (const char* fg = std::getenv("TELA_TP_FORCE_HEAD_GROUPS"); fg && *fg) {
++    const int v = std::atoi(fg);
++    if (v > 1 && (heads % v) == 0) {
++      eff_mode.head_groups = v;
++      eff_mode.skip_reuse = true;
++      fprintf(stderr, "[tp:c2] force head_groups=%d (was %d) skip_reuse=1\n", v, mode.head_groups);
++    }
++  }
++
++  const plan::Settings mode_attn = apply_skip_reuse(attention, eff_mode.skip_reuse);
+   const detail::DitScratchBytes sc =
+-      detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
++      detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, eff_mode);
+ 
+   const int inner = heads * head_dim;
+   const bool has_control = request != nullptr && !request->control_latent.empty();
+@@ -820,9 +832,9 @@
+   b.swiglu_quant = sc.swiglu_quant;
+   b.qkv_chunk = sc.qkv_chunk;
+   b.head_groups = sc.head_groups;
+-  b.ring_mode = mode.ring_mode;
+-  b.branch_streamed = mode.stream_branch;
+-  b.skip_reuse = mode.skip_reuse;
++  b.ring_mode = eff_mode.ring_mode;
++  b.branch_streamed = eff_mode.stream_branch;
++  b.skip_reuse = eff_mode.skip_reuse;
+   b.attn_scratch_bytes = sc.attn_scratch;
+   b.out_scratch_bytes = has_control ? std::max(sc.out_scratch, controlnet::scratch_bytes(model, s.rows)) : sc.out_scratch;
+   b.mlp_scratch_bytes = sc.mlp_scratch;
+@@ -919,8 +931,8 @@
+   slots.add(b.out_scratch, std::max<std::size_t>(b.out_scratch_bytes, 256), attention_out, attention_out);
+   slots.add(b.mlp_scratch, std::max<std::size_t>(b.mlp_scratch_bytes, 256), mlp, mlp);
+   slots.add(b.ref_branch_scratch, model.ref_lora ? model.ref_lora->scratch_bytes(s.ref_rows) : 0, attention_in, mlp);
+-  if (mode.ring_mode == RingMode::linear_2slot) {
+-    if (const std::size_t hdr = compute_mode_metrics(model.weights, mode).max_hdr_bytes; hdr > 0)
++  if (eff_mode.ring_mode == RingMode::linear_2slot) {
++    if (const std::size_t hdr = compute_mode_metrics(model.weights, eff_mode).max_hdr_bytes; hdr > 0)
+       slots.add(b.block_hdr_stage, hdr, attention_in, mlp);
+   }
+   slots.add(b.head_adaln, std::size_t(s.timesteps) * 2 * hidden, head, head);
+@@ -1107,7 +1119,11 @@
+                      double(best_peak) / (1024.0 * 1024.0), double(plan.budget) / (1024.0 * 1024.0)));
+   }
+ 
+-  const bool streaming = plan.has_blocks && resident < block_count;
++  bool streaming = plan.has_blocks && resident < block_count;
++  if (model.mgpu_device2 >= 0) {
++    streaming = false;
++    resident = block_count;
++  }
+   H3Mode chosen = plan.modes[std::size_t(chosen_idx)];
+   if (!streaming) { chosen.ring_mode = RingMode::none; chosen.stream_branch = false; }
+ 
+@@ -1127,7 +1143,10 @@
+   }
+ 
+   const std::size_t heap_used = model.heap.used(), branch_used = model.branch_heap.used();
+-  const std::size_t keep_bytes = streaming ? (resident > 0 ? w.block_offset[resident] : w.non_block_bytes) : heap_used;
++  std::size_t keep_bytes = streaming ? (resident > 0 ? w.block_offset[resident] : w.non_block_bytes) : heap_used;
++  if (model.mgpu_device2 >= 0 && model.mgpu_split_block > 0 && model.mgpu_split_block < block_count) {
++    keep_bytes = w.block_offset[model.mgpu_split_block];
++  }
+   const std::size_t branch_keep = (streaming && chosen.stream_branch && plan.has_block_branch)
+                                       ? (resident > 0 ? w.branch_block_offset[resident] : w.branch_non_block_bytes)
+                                       : branch_used;
+@@ -1363,9 +1382,11 @@
+       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
+       if (!stop_here && step + 1 < run_steps && history_count(request.sampler) > 0) hist.push(b.denoised, floats, stream);
+     }
++    tp3_latent_capture("step", step, b.x, floats, stream);
+     cache.consec_skips = 0;
+   };
+ 
++  tp3_latent_capture("init", -1, b.x, floats, stream);
+   const bool defer_sync = run_steps > 1 && !cache.active && !liteca.active() && !trace.active() &&
+                           request.layout_no_kf.rows == 0 && !gpu::is_paced();
+   if (defer_sync) {
+@@ -1525,11 +1546,51 @@
+   return {c.plan.picked.index >= 0, c.plan.picked.peak_bytes + vram::k_ctx_overhead_bytes};
+ }
+ 
++void prepare_tp_plan(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
++  const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
++  const DitShape shape = make_dit_shape(request, evals);
++  H3Mode mode;
++  mode.qkv_chunk = k_tp_qkv_chunk;
++  mode.head_groups = 1;
++  mode.stream_branch = false;
++  mode.skip_reuse = true;
++  mode.ring_mode = RingMode::none;
++  const plan::Settings mode_attn = apply_skip_reuse(attention, true);
++  Slots slots;
++  layout_dit_slots(model, shape, &request, mode_attn, mode, model.buffers, model.plan.step_cache, slots);
++  model.arena.release();
++  slots.place_into(model.arena, 0);
++  model.resident_blocks = block_count;
++  model.branch_resident_blocks = block_count;
++  model.stream_pieces = {};
++  tp_prepare(model, request, mode_attn, stream);
++  tp_mem_point(model, "M08");
++}
++
+ void prepare(Model& model, const Request& request, const plan::Settings& attention, std::size_t stage_bytes,
+              cudaStream_t stream) {
+   const plan::Settings eff_attn = effective_step_attention(request, attention, false);
++  if (model.tp) tp_validate_request(model, request, eff_attn);
+   controlnet::prepare(model, request, eff_attn, stream);
++  if (model.tp) {
++    prepare_tp_plan(model, request, eff_attn, stream);
++    return;
++  }
+   prepare_dit_plan(model, request, eff_attn, stage_bytes, stream);
++}
++
++void prepare_mgpu_companion(Model& model, const Request& request, const plan::Settings& attention,
++                            const H3Mode& mode, cudaStream_t stream) {
++  const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
++  const DitShape shape = make_dit_shape(request, evals);
++  Slots slots;
++  layout_dit_slots(model, shape, &request, attention, mode, model.buffers, model.plan.step_cache, slots);
++  model.arena.release();
++  slots.place_into(model.arena, 0);
++  model.resident_blocks = block_count;
++  model.branch_resident_blocks = block_count;
++  model.stream_pieces = {};
++  detail::init_render_tables(model, request, attention, stream);
+ }
+ 
+ Result render(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
+@@ -1569,6 +1630,8 @@
+                    stream);
+ 
+   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
++  tp3_latent_capture("final", -1, out_src, video_floats, stream);
++  tp3_latent_capture("vae_in", -1, out_src, floats, stream);
+   result.video.resize(video_floats);
+   result.audio.resize(floats - video_floats);
+   if (request.stop_after_step > 0 && floats > video_floats) result.audio_state.resize(floats - video_floats);
+--- a/native/src/models/h3/dit_weights.cpp
++++ b/native/src/models/h3/dit_weights.cpp
+@@ -1,5 +1,6 @@
+ #include "models/h3/dit_graph.h"
+ #include "models/h3/dit_weights_internal.h"
++#include "models/h3/dit_tp.h"
+ #include "models/h3/dit_sampler_internal.h"
+ #include "models/h3/lora_policy.h"
+ #include "models/common/quantize.h"
+@@ -933,6 +934,54 @@
+   model.weights.reset();
+   Weights& w = model.weights;
+ 
++  if (tp_enabled()) {
++    if (!stack.maps.empty()) tp_unsupported("lora", std::to_string(stack.maps.size()));
++    if (!w4a4.adapter_overlay.empty()) tp_unsupported("adapter_overlay", "1");
++    if (w4a4.force_host_refiner) tp_unsupported("force_host_refiner", "1");
++    if (std::any_of(w4a4.dial_condition_bias.begin(), w4a4.dial_condition_bias.end(),
++                    [](float v) { return v != 0.f; }))
++      tp_unsupported("dial_condition_bias", "nonzero");
++    if (!w4a4.act_scales.empty()) tp_unsupported("act_scales", "1");
++    if (!w4a4.hessians_dir.empty()) tp_unsupported("hessians_dir", "1");
++    if (self_contained_w4a4 || self_contained_nvfp4) tp_unsupported("self_contained", "1");
++    if (has_w4a4_blocks(file) || has_nvfp4_blocks(file)) tp_unsupported("quantized_blocks", "1");
++    const bool has_audio_tp = detail::has_tensor(l, "audio_patch_proj.weight");
++    const PddConfig pdd_tp = detail::detect_pdd_config(file, l);
++    const H3Linears h3_lin_tp = linears_for(has_audio_tp, pdd_tp.steps, has_audio_tp ? pdd_tp.audio_steps : 1);
++    load_non_block_weights(file, l, w);
++    const auto ref_lins_tp = h3_lin_tp.refiner_gemms();
++    int ridx_tp = 0;
++    for (int i = 0; i < refiner_block_count; ++i) {
++      const std::string at = "token_refiner.blocks." + std::to_string(i) + ".";
++      RefinerBlock& block = w.refiner[i];
++      block.norm1 = detail::upload<bf16>(l, at + "norm1.weight", {hidden});
++      block.norm2 = detail::upload<bf16>(l, at + "norm2.weight", {hidden});
++      block.q_norm = detail::upload<bf16>(l, at + "attn.q_norm.weight", {head_dim});
++      block.k_norm = detail::upload<bf16>(l, at + "attn.k_norm.weight", {head_dim});
++      for (linear::Weight* weight : {&block.qkv, &block.out, &block.fc1, &block.fc2})
++        *weight = detail::load_linear(l, ref_lins_tp[ridx_tp++], Format::bf16);
++    }
++    w.condition = detail::load_linear(l, h3_lin_tp.condition(), Format::bf16);
++    w.condition.bias = detail::upload<bf16>(l, "condition_proj.bias", {hidden});
++    model.heap.align_granularity();
++    w.non_block_bytes = model.heap.used();
++    tp_attach_and_load(model, checkpoint, file, stream);
++    uploader.drain();
++    gpu::sync_setup(stream);
++    model.resident_blocks = block_count;
++    model.branch_resident_blocks = block_count;
++    model.stream_pieces = {};
++    for (int i = 0; i < block_count; ++i) {
++      w.blocks[i].base_adaln = w.blocks[i].adaln;
++      w.blocks[i].base_adaln_bias = w.blocks[i].adaln_bias;
++    }
++    if (os::plan_host_tier(file.total_bytes(), 0, vram::probe_host_budget(model.heap.device())) == os::HostTier::disk) {
++      file.advise_dontneed();
++      os::trim_working_set(std::size_t(256) << 20);
++    }
++    return;
++  }
++
+   const bool has_audio = detail::has_tensor(l, "audio_patch_proj.weight");
+   const PddConfig pdd = detail::detect_pdd_config(file, l);
+   const H3Linears h3_lin = linears_for(has_audio, pdd.steps, has_audio ? pdd.audio_steps : 1);
+--- a/native/src/models/h3/options.cpp
++++ b/native/src/models/h3/options.cpp
+@@ -425,6 +425,22 @@
+   } else if (key == "refiner-residency") {
+     static constexpr std::pair<std::string_view, bool> k_residency[] = {{"auto", false}, {"host", true}};
+     options.force_host_refiner = named(key, value, k_residency, ascii_lower(value));
++  } else if (key == "device2") {
++    const int d2 = number<int>(key, value, value);
++    if (d2 < -1) fail(key, value, "device2 must be >= -1 (-1 disables dual-GPU layer split)");
++    options.device2 = d2;
++  } else if (key == "split-block") {
++    const int sb = number<int>(key, value, value);
++    if (sb < 1 || sb >= block_count) fail(key, value, "split-block must be in [1, " + std::to_string(block_count - 1) + "]");
++    options.split_block = sb;
++  } else if (key == "device2") {
++    const int d2 = number<int>(key, value, value);
++    if (d2 < -1) fail(key, value, "device2 must be >= -1 (-1 disables dual-GPU layer split)");
++    options.device2 = d2;
++  } else if (key == "split-block") {
++    const int sb = number<int>(key, value, value);
++    if (sb < 1 || sb >= block_count) fail(key, value, "split-block must be in [1, " + std::to_string(block_count - 1) + "]");
++    options.split_block = sb;
+   } else if (key == "window-frames") {
+     options.window_frames = parse_nonneg_int(key, value);
+   } else if (key == "window-overlap") {
+@@ -671,6 +687,10 @@
+       {"save-request", K::host_path, H::deny},
+       {"resume-step", K::integer, H::allow},
+       {"plato-key", K::model_asset, H::deny, R::none, "plato_keys"},
++      {"device2", K::integer, H::allow},
++      {"split-block", K::integer, H::allow},
++      {"device2", K::integer, H::allow},
++      {"split-block", K::integer, H::allow},
+       {"window-frames", K::integer, H::allow},
+       {"window-overlap", K::integer, H::allow},
+       {"window-rope", K::text, H::allow},
+--- a/native/src/models/h3/options.h
++++ b/native/src/models/h3/options.h
+@@ -82,6 +82,8 @@
+   vae::DecodePrecision vae_decode_precision = vae::DecodePrecision::int8;
+   text_encoder::WeightPrecision text_precision = text_encoder::WeightPrecision::int8;
+   int window_frames = 0;
++  int device2 = -1;
++  int split_block = 25;
+   int window_overlap = 0;
+   bool is_window_rope_global = false;
+   engine::WindowBlend window_blend{};
+--- a/native/src/models/h3/pipeline.cpp
++++ b/native/src/models/h3/pipeline.cpp
+@@ -1,3 +1,4 @@
++#include "models/h3/mgpu.h"
+ #include "models/h3/pipeline.h"
+ #include "models/h3/pipeline/internal.h"
+ 
+@@ -979,11 +980,14 @@
+   void load_dit_and_controlnet(const model::Options& opts, const lora::Stack& stack,
+                                std::span<const lora::File> eff_loras, const model::W4A4LoadOptions& w4a4_opts,
+                                std::size_t cn_bytes, bool load_controlnet, cudaStream_t stream) {
++    model_.mgpu.reset();
++    model_.mgpu_device2 = -1;
+     model::load(model_, opts.checkpoint, stack, stream, w4a4_opts);
+     if (!loras_with(eff_loras, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
+     else model_.branch_heap.reset();
+     if (load_controlnet && !opts.controlnet.path.empty())
+       model_.controlnet = load_controlnet_weights(opts, model_.profile.precision.weights, cn_bytes, stream);
++    if (opts.device2 >= 0) model::mgpu_load_companion(model_, opts, stack, w4a4_opts, stream);
+   }
+ 
+   void ensure_dit_loaded(cudaStream_t stream, tela_progress_fn fn, void* ctx) {
+@@ -1146,6 +1150,18 @@
+             : ensure_codecs().decode_scratch_bytes(s.request.video_t, s.request.video_h, s.request.video_w,
+                                                    s.request.audio_t, s.eff_pack.audio_mode, s.eff_pack.audio_window,
+                                                    s.eff_pack.is_lock_video);
++    if (options_.device2 >= 0 && !model_.mgpu) {
++      if (s.wplan.is_windowed())
++        throw std::runtime_error("device2 layer split does not support windowed mode");
++      const Safetensors ckpt_probe(options_.checkpoint);
++      const lora::Stack stack = lora::open(deferred_eff_loras_, model::linears_for(ckpt_probe).all, model::lora_policy());
++      model::W4A4LoadOptions w4a4_opts;
++      model::mgpu_load_companion(model_, options_, stack, w4a4_opts, stream);
++      (void)stream;
++    }
++    if (options_.device2 >= 0 && s.wplan.is_windowed()) {
++      throw std::runtime_error("device2 layer split does not support windowed mode");
++    }
+     if (!s.wplan.is_windowed())
+       model::prepare(model_, s.request, s.eff_attn, stage_bytes, stream);
+     else
+--- a/native/src/nn/mlp.cpp
++++ b/native/src/nn/mlp.cpp
+@@ -7,6 +7,10 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <stdexcept>
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <string>
+ 
+ namespace tela::nn {
+ namespace {
+@@ -34,6 +38,41 @@
+   if (act == Activation::gelu_tanh) norm::gelu_tanh(buf.data, buf.numel(), stream);
+   else if (act == Activation::gelu_exact) norm::gelu_exact(buf.data, buf.numel(), stream);
+   else if (act == Activation::silu) norm::silu(buf.data, buf.numel(), stream);
++}
++
++
++// [TP_PROJ_BRANCH_LOG]
++static void tp_branch_log_once(int in_cols, int total_rows, int base_chunk, int fused_step, bool sq_hw,
++                               bool sq_capable, bool use_fused_sq, bool use_fused_swiglu, int fc2_input_kind,
++                               bool fuse_fc2_gate, bool fuse_qnorm, bool swiglu_quant_flag, bool tap_active,
++                               bool record_perf, const Linear& fc1, const Linear& fc2, const MlpHooks& hooks) {
++  int dev = 0, cc_major = 0, cc_minor = 0;
++  cudaGetDevice(&dev);
++  cudaDeviceProp prop{};
++  if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) { cc_major = prop.major; cc_minor = prop.minor; }
++  char key[1024];
++  std::snprintf(key, sizeof(key),
++      "%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d_%d",
++      int(fc1.format), int(fc2.format), int(fc1.path), int(fc2.path), sq_hw, sq_capable, use_fused_sq,
++      use_fused_swiglu, fc2_input_kind, fuse_fc2_gate, fuse_qnorm, tap_active, int(fc1.has_branch()),
++      int(fc2.has_branch()), hooks.post_fc1_pre_act != nullptr, hooks.post_fc2 != nullptr,
++      int(fc1.w.bias != nullptr || fc2.w.bias != nullptr), base_chunk);
++  static std::set<std::string> seen;
++  if (seen.count(key)) return;
++  seen.insert(key);
++  std::fprintf(stderr,
++      "[tp:path] sm=%d%d dev=%d fc1_fmt=%d fc2_fmt=%d fc1_path=%d fc2_path=%d fc1_bias=%d fc2_bias=%d "
++      "sq_hw=%d sq_capable=%d use_fused_sq=%d use_fused_swiglu=%d fc2_input=%s fuse_qnorm=%d fuse_fc2_gate=%d "
++      "swiglu_quant_flag=%d tap=%d record_perf=%d branch_fc1=%d branch_fc2=%d hooks_active=%d "
++      "in_cols=%d total_rows=%d base_chunk=%d fused_step=%d\n",
++      cc_major, cc_minor, dev, int(fc1.format), int(fc2.format), int(fc1.path), int(fc2.path),
++      int(fc1.w.bias != nullptr), int(fc2.w.bias != nullptr), int(sq_hw), int(sq_capable), int(use_fused_sq),
++      int(use_fused_swiglu), fc2_input_kind == 1 ? "swiglu" : (fc2_input_kind == 2 ? "gelu_tanh" : "plain"),
++      int(fuse_qnorm), int(fuse_fc2_gate), int(swiglu_quant_flag), int(tap_active), int(record_perf),
++      int(fc1.has_branch()), int(fc2.has_branch()),
++      int(hooks.post_fc1_pre_act != nullptr || hooks.post_fc2 != nullptr || hooks.post_ctx != nullptr),
++      in_cols, total_rows, base_chunk, fused_step);
++  std::fflush(stderr);
+ }
+ 
+ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<__nv_bfloat16>* rms,
+@@ -145,6 +184,11 @@
+         : fuse_gelu_tanh                                                       ? linear::Input::gelu_tanh
+                                                                                : linear::Input::plain;
+ 
++    if (r0 == r0_base && (std::getenv("TELA_TP_BRANCH_LOG") != nullptr || std::getenv("TELA_TP_CAPTURE_DIR") != nullptr)) {
++      tp_branch_log_once(in_cols, total_rows, base_chunk, fused_step, sq_hw, sq_capable, use_fused_sq,
++                         use_fused_swiglu, static_cast<int>(fc2_in_kind), fuse_fc2_gate, fuse_qnorm,
++                         mlp.swiglu_quant, c.tap.active(), c.record_perf, fc1, fc2, hooks);
++    }
+     auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
+     auto fc1_ws = c.alloc_ws(detail::coded_bytes_for(fc1.format, fc1.path, linear::Input::plain, n, in_cols, fc1.w));
+     auto fc1_br_ws =
+--- /dev/null
++++ b/native/src/kernels/linear/tp_reduce.cu
+@@ -0,0 +1,490 @@
++#include "kernels/linear/tp_reduce.h"
++
++#include "core/check.h"
++#include "core/math.h"
++#include "kernels/linear/input.cuh"
++
++#include <stdexcept>
++#include <type_traits>
++
++#include "kernels/common/convert.cuh"
++#include "kernels/common/l2.cuh"
++#include "kernels/common/launch.cuh"
++#include "kernels/common/mma.cuh"
++#include "kernels/linear/convrot.cuh"
++#include "kernels/norm/find_mod.cuh"
++#include "kernels/norm/norm.h"
++
++#include <cutlass/gemm/threadblock/threadblock_swizzle.h>
++
++#include <cstdint>
++
++namespace tela::tp_reduce {
++namespace {
++
++constexpr int k_warps = 7;
++constexpr int k_half_warps = k_warps * 2;
++constexpr unsigned k_all_lanes = 0xffffffffu;
++
++__device__ __forceinline__ void unpack_bf16_ptr(uint4 raw, float* dst) {
++  const auto* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    const float2 pair = __bfloat1622float2(p[i]);
++    dst[2 * i] = pair.x;
++    dst[2 * i + 1] = pair.y;
++  }
++}
++
++__device__ __forceinline__ void store_q16_cs(const float (&v)[16], float inv_scale, std::int8_t* dst) {
++  const uint4 packed = tela::kernels::pack_s8x16(v, inv_scale);
++  l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
++}
++
++template <bool StoreRot>
++__global__ void __launch_bounds__(k_warps * 32, 2)
++    rot_peak_kernel(const __nv_bfloat16* __restrict__ x, int cols, float* __restrict__ rot_out,
++                    float* __restrict__ peak_out) {
++  __shared__ float scratch[k_half_warps * linear::k_convrot_group16_smem_stride];
++  __shared__ float warp_peak[k_warps];
++  const int row = int(blockIdx.x), warp = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
++  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
++  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
++  float* sm = scratch + hw * linear::k_convrot_group16_smem_stride;
++  const uint64_t pol = l2::policy<l2::Evict::first>();
++  const int n_groups = cols >> 8;
++
++  float peak = 0.f;
++  for (int p = 0, g = hw; g < n_groups; p++, g = hw + p * k_half_warps) {
++    const int col = g * 256 + 16 * t;
++    const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
++    float v[16];
++    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
++    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
++    linear::rotate_group16(v, sm, t, half_mask);
++#pragma unroll
++    for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
++    if constexpr (StoreRot) {
++      float* dst = rot_out + std::size_t(row) * cols + col;
++#pragma unroll
++      for (int q = 0; q < 4; ++q) {
++        reinterpret_cast<float4*>(dst)[q] = make_float4(v[4 * q], v[4 * q + 1], v[4 * q + 2], v[4 * q + 3]);
++      }
++    }
++  }
++#pragma unroll
++  for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_all_lanes, peak, offset));
++  if (lane == 0) warp_peak[warp] = peak;
++  __syncthreads();
++  for (int w = 0; w < k_warps; ++w) peak = fmaxf(peak, warp_peak[w]);
++  if (threadIdx.x == 0) peak_out[row] = peak;
++}
++
++__global__ void __launch_bounds__(128, 4)
++    quant_rot_ext_kernel(const float* __restrict__ rot, const float* __restrict__ global_peak,
++                         std::int8_t* __restrict__ codes, float* __restrict__ out_scale, int cols) {
++  const int row = int(blockIdx.x);
++  const float top = fmaxf(global_peak[row], 1e-30f);
++  const float inv = 127.f / top;
++  if (threadIdx.x == 0) out_scale[row] = top / 127.f;
++  const int n_chunks = cols >> 4;
++  for (int ch = int(threadIdx.x); ch < n_chunks; ch += 128) {
++    const std::size_t at = std::size_t(row) * cols + ch * 16;
++    const float4* src = reinterpret_cast<const float4*>(rot + at);
++    float v[16];
++#pragma unroll
++    for (int q = 0; q < 4; ++q) {
++      const float4 f = src[q];
++      v[4 * q] = f.x; v[4 * q + 1] = f.y; v[4 * q + 2] = f.z; v[4 * q + 3] = f.w;
++    }
++    store_q16_cs(v, inv, codes + at);
++  }
++}
++
++__global__ void __launch_bounds__(k_warps * 32, 2)
++    quant_bf16_ext_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ global_peak,
++                          std::int8_t* __restrict__ codes, float* __restrict__ out_scale, int cols) {
++  __shared__ float scratch[k_half_warps * linear::k_convrot_group16_smem_stride];
++  const int row = int(blockIdx.x), lane = int(threadIdx.x) & 31;
++  const int sub = lane >> 4, t = lane & 15, warp = int(threadIdx.x) >> 5, hw = warp * 2 + sub;
++  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
++  float* sm = scratch + hw * linear::k_convrot_group16_smem_stride;
++  const uint64_t pol = l2::policy<l2::Evict::first>();
++  const int n_groups = cols >> 8;
++  const float top = fmaxf(global_peak[row], 1e-30f);
++  const float inv = 127.f / top;
++  if (threadIdx.x == 0) out_scale[row] = top / 127.f;
++
++  for (int p = 0, g = hw; g < n_groups; p++, g = hw + p * k_half_warps) {
++    const int col = g * 256 + 16 * t;
++    const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
++    float v[16];
++    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
++    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
++    linear::rotate_group16(v, sm, t, half_mask);
++    store_q16_cs(v, inv, codes + std::size_t(row) * cols + col);
++  }
++}
++
++__global__ void max_peaks_kernel(const float* a, const float* b, float* out, int n) {
++  int i = int(blockIdx.x) * blockDim.x + int(threadIdx.x);
++  if (i < n) out[i] = fmaxf(a[i], b[i]);
++}
++
++__device__ __forceinline__ int swz_s8_64(int r, int c16) {
++  return (r << 6) | ((c16 ^ ((r >> 1) & 3)) << 4);
++}
++
++union ProbeSmem {
++  struct {
++    alignas(128) std::int8_t a[2][128 * 64];
++    alignas(128) std::int8_t b[2][128 * 64];
++  } main;
++  alignas(128) __nv_bfloat16 epi[64 * 136];
++};
++static_assert(sizeof(ProbeSmem) == 32768);
++
++__device__ __forceinline__ uint4 load_s8x16_safe(const std::int8_t* ptr, int gk, int k, bool aligned16) {
++  if (aligned16 && gk + 16 <= k) return *reinterpret_cast<const uint4*>(ptr);
++  const int rem = k - gk;
++  auto load_u32 = [&](int off) -> std::uint32_t {
++    std::uint32_t v = 0u;
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++      if (off + i < rem) v |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(ptr[off + i])) << (i * 8);
++    }
++    return v;
++  };
++  return make_uint4(load_u32(0), load_u32(4), load_u32(8), load_u32(12));
++}
++
++// Plain-only variant of int8_sm75 sm75_int8_gemm_kernel with selectable output epilogue.
++template <bool FastK, int OutKind>
++__global__ void __launch_bounds__(256, 1)
++    probe_gemm_kernel(int m, int n, int k, const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
++                      const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
++                      const __nv_bfloat16* __restrict__ bias, void* __restrict__ out, int swizzle_log_tile) {
++#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
++  __shared__ ProbeSmem sm;
++  cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4> swizzle;
++  const cutlass::gemm::GemmCoord tile = swizzle.get_tile_offset(swizzle_log_tile);
++  const int bm = tile.m() * 128;
++  const int bn = tile.n() * 128;
++  if (bm >= m || bn >= n) return;
++
++  const int tid = static_cast<int>(threadIdx.x);
++  const int warp = tid >> 5, lane = tid & 31;
++  const int wm = warp >> 1, wn = warp & 1;
++  const int gid = lane >> 2, t4 = lane & 3;
++  const bool k_aligned16 = FastK || ((k & 15) == 0 && kernels::is_aligned16(a) && kernels::is_aligned16(w));
++
++  const int r0 = tid >> 2, c16 = tid & 3;
++  const int w_off0 = swz_s8_64(r0, c16);
++  const int gk_off = c16 * 16;
++  const bool valid_a0 = (bm + r0) < m;
++  const bool valid_a1 = (bm + r0 + 64) < m;
++  const std::int8_t* a_ptr0 = valid_a0 ? (a + std::size_t(bm + r0) * k + gk_off) : nullptr;
++  const std::int8_t* a_ptr1 = valid_a1 ? (a + std::size_t(bm + r0 + 64) * k + gk_off) : nullptr;
++
++  int gn0 = bn + r0, gn1 = bn + r0 + 64;
++  const bool valid_b0 = gn0 < n, valid_b1 = gn1 < n;
++  const std::int8_t* b_ptr0 = valid_b0 ? (w + std::size_t(gn0) * k + gk_off) : nullptr;
++  const std::int8_t* b_ptr1 = valid_b1 ? (w + std::size_t(gn1) * k + gk_off) : nullptr;
++
++  auto load_tile = [&](int k0, uint4 (&pa)[2], uint4 (&pb)[2]) {
++    if constexpr (FastK) {
++      pa[0] = valid_a0 ? *reinterpret_cast<const uint4*>(a_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
++      pa[1] = valid_a1 ? *reinterpret_cast<const uint4*>(a_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
++      pb[0] = valid_b0 ? *reinterpret_cast<const uint4*>(b_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
++      pb[1] = valid_b1 ? *reinterpret_cast<const uint4*>(b_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
++    } else {
++      const int gk = k0 + gk_off;
++      pa[0] = (valid_a0 && gk < k) ? load_s8x16_safe(a_ptr0 + k0, gk, k, k_aligned16) : make_uint4(0u, 0u, 0u, 0u);
++      pa[1] = (valid_a1 && gk < k) ? load_s8x16_safe(a_ptr1 + k0, gk, k, k_aligned16) : make_uint4(0u, 0u, 0u, 0u);
++      pb[0] = (valid_b0 && gk < k) ? load_s8x16_safe(b_ptr0 + k0, gk, k, k_aligned16) : make_uint4(0u, 0u, 0u, 0u);
++      pb[1] = (valid_b1 && gk < k) ? load_s8x16_safe(b_ptr1 + k0, gk, k, k_aligned16) : make_uint4(0u, 0u, 0u, 0u);
++    }
++  };
++
++  const int a_ld_off0 = swz_s8_64(wm * 32 + (lane & 15), lane >> 4);
++  const int b_ld_off0 = swz_s8_64(wn * 64 + (lane & 7) + ((lane & 16) >> 1), (lane >> 3) & 1);
++
++  std::int32_t acc[2][8][4] = {};
++
++  uint4 pa[2], pb[2];
++  if (k > 0) {
++    load_tile(0, pa, pb);
++    *reinterpret_cast<uint4*>(&sm.main.a[0][w_off0]) = pa[0];
++    *reinterpret_cast<uint4*>(&sm.main.a[0][w_off0 + 4096]) = pa[1];
++    *reinterpret_cast<uint4*>(&sm.main.b[0][w_off0]) = pb[0];
++    *reinterpret_cast<uint4*>(&sm.main.b[0][w_off0 + 4096]) = pb[1];
++    __syncthreads();
++  }
++
++  int stage = 0;
++  for (int k0 = 0; k0 < k; k0 += 64) {
++    const int next_k0 = k0 + 64;
++    const bool has_next = next_k0 < k;
++    if (has_next) load_tile(next_k0, pa, pb);
++
++    const std::int8_t* sa = sm.main.a[stage];
++    const std::int8_t* sb = sm.main.b[stage];
++#pragma unroll
++    for (int ks = 0; ks < 2; ++ks) {
++      const int k_xor = ks << 5;
++      std::uint32_t fa[2][4];
++      kernels::ldmatrix_x4(fa[0], &sa[a_ld_off0 ^ k_xor]);
++      kernels::ldmatrix_x4(fa[1], &sa[(a_ld_off0 + 1024) ^ k_xor]);
++#pragma unroll
++      for (int ni2 = 0; ni2 < 4; ++ni2) {
++        const int b_step = ni2 * 1024;
++        std::uint32_t fb[4];
++        kernels::ldmatrix_x4(fb, &sb[(b_ld_off0 + b_step) ^ k_xor]);
++#pragma unroll
++        for (int mi = 0; mi < 2; ++mi) {
++          kernels::mma_m16n8k32_s8_sat(acc[mi][2 * ni2], fa[mi], fb[0], fb[1]);
++          kernels::mma_m16n8k32_s8_sat(acc[mi][2 * ni2 + 1], fa[mi], fb[2], fb[3]);
++        }
++      }
++    }
++
++    if (has_next) {
++      const int next_stage = stage ^ 1;
++      *reinterpret_cast<uint4*>(&sm.main.a[next_stage][w_off0]) = pa[0];
++      *reinterpret_cast<uint4*>(&sm.main.a[next_stage][w_off0 + 4096]) = pa[1];
++      *reinterpret_cast<uint4*>(&sm.main.b[next_stage][w_off0]) = pb[0];
++      *reinterpret_cast<uint4*>(&sm.main.b[next_stage][w_off0 + 4096]) = pb[1];
++      __syncthreads();
++      stage = next_stage;
++    }
++  }
++
++  if constexpr (OutKind == 0) {
++    const bool vec2_y = (n & 1) == 0 && (reinterpret_cast<std::uintptr_t>(out) & 3u) == 0u;
++    auto* y = static_cast<__nv_bfloat16*>(out);
++#pragma unroll
++    for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++      for (int rr = 0; rr < 2; ++rr) {
++        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
++        if (gr >= m) continue;
++        const float xs = x_scale[gr];
++#pragma unroll
++        for (int ni = 0; ni < 8; ++ni) {
++          const int gc = bn + wn * 64 + ni * 8 + 2 * t4;
++          if (gc >= n) continue;
++          const float v0 = float(acc[mi][ni][2 * rr]) * xs * w_scale[gc] + (bias ? __bfloat162float(bias[gc]) : 0.f);
++          if (gc + 1 < n) {
++            const float v1 = float(acc[mi][ni][2 * rr + 1]) * xs * w_scale[gc + 1] +
++                             (bias ? __bfloat162float(bias[gc + 1]) : 0.f);
++            __nv_bfloat16* dst = y + std::size_t(gr) * n + gc;
++            if (vec2_y) {
++              *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
++            } else {
++              dst[0] = __float2bfloat16_rn(v0);
++              dst[1] = __float2bfloat16_rn(v1);
++            }
++          } else {
++            y[std::size_t(gr) * n + gc] = __float2bfloat16_rn(v0);
++          }
++        }
++      }
++    }
++  } else if constexpr (OutKind == 1) {
++    auto* y = static_cast<std::int32_t*>(out);
++#pragma unroll
++    for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++      for (int rr = 0; rr < 2; ++rr) {
++        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
++        if (gr >= m) continue;
++#pragma unroll
++        for (int ni = 0; ni < 8; ++ni) {
++          const int gc = bn + wn * 64 + ni * 8 + 2 * t4;
++          if (gc >= n) continue;
++          y[std::size_t(gr) * n + gc] = acc[mi][ni][2 * rr];
++          if (gc + 1 < n) y[std::size_t(gr) * n + gc + 1] = acc[mi][ni][2 * rr + 1];
++        }
++      }
++    }
++  } else {
++    auto* y = static_cast<float*>(out);
++#pragma unroll
++    for (int mi = 0; mi < 2; ++mi) {
++#pragma unroll
++      for (int rr = 0; rr < 2; ++rr) {
++        const int gr = bm + wm * 32 + mi * 16 + gid + 8 * rr;
++        if (gr >= m) continue;
++        const float xs = x_scale[gr];
++#pragma unroll
++        for (int ni = 0; ni < 8; ++ni) {
++          const int gc = bn + wn * 64 + ni * 8 + 2 * t4;
++          if (gc >= n) continue;
++          const float v0 = float(acc[mi][ni][2 * rr]) * xs * w_scale[gc];
++          if (gc + 1 < n) {
++            const float v1 = float(acc[mi][ni][2 * rr + 1]) * xs * w_scale[gc + 1];
++            y[std::size_t(gr) * n + gc] = v0;
++            y[std::size_t(gr) * n + gc + 1] = v1;
++          } else {
++            y[std::size_t(gr) * n + gc] = v0;
++          }
++        }
++      }
++    }
++  }
++#endif
++}
++
++__global__ void reduce_i32_row_kernel(const int32_t* __restrict__ local_acc, const int32_t* __restrict__ peer_acc,
++                                      int32_t* __restrict__ sum_out, const float* __restrict__ x_scale,
++                                      const float* __restrict__ w_scale, __nv_bfloat16* __restrict__ y_out,
++                                      int cols, bool has_peer, bool write_sum) {
++  const int row = int(blockIdx.x);
++  const float xs = x_scale[row];
++  const int32_t* la = local_acc + std::size_t(row) * cols;
++  const int32_t* pa = peer_acc ? (peer_acc + std::size_t(row) * cols) : nullptr;
++  int32_t* so = (write_sum && sum_out) ? (sum_out + std::size_t(row) * cols) : nullptr;
++  __nv_bfloat16* yo = y_out + std::size_t(row) * cols;
++  for (int c = int(threadIdx.x); c < cols; c += 512) {
++    const int32_t s = has_peer ? (la[c] + pa[c]) : la[c];
++    if (write_sum && so) so[c] = s;
++    const float v = float(s) * xs * w_scale[c];
++    yo[c] = __float2bfloat16_rn(v);
++  }
++}
++
++__global__ void reduce_bf16_row_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
++                                       __nv_bfloat16* __restrict__ y_out, int cols) {
++  const int row = int(blockIdx.x);
++  for (int c = int(threadIdx.x); c < cols; c += 256) {
++    const std::size_t i = std::size_t(row) * cols + c;
++    const float va = __bfloat162float(a[i]);
++    const float vb = b ? __bfloat162float(b[i]) : 0.f;
++    y_out[i] = __float2bfloat16_rn(va + vb);
++  }
++}
++
++__global__ void reduce_fp32_row_kernel(const float* __restrict__ a, const float* __restrict__ b,
++                                       __nv_bfloat16* __restrict__ y_out, int cols) {
++  const int row = int(blockIdx.x);
++  for (int c = int(threadIdx.x); c < cols; c += 256) {
++    const std::size_t i = std::size_t(row) * cols + c;
++    const float va = a[i];
++    const float vb = b ? b[i] : 0.f;
++    y_out[i] = __float2bfloat16_rn(va + vb);
++  }
++}
++
++__global__ void gate_add_row_kernel(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale_tbl, int stride,
++                                    const norm::Range* ranges, int count, const int32_t* row_mod, int begin,
++                                    int cols) {
++  const int local_row = int(blockIdx.x);
++  const int h_row = begin + local_row;
++  const int mod = norm::find_mod(ranges, count, row_mod, h_row);
++  const float* g = scale_tbl + std::size_t(mod) * stride;
++  // y is a chunk buffer [rows, cols] local to this call; h is the full [*, cols] residual stream.
++  __nv_bfloat16* hr = h + std::size_t(h_row) * cols;
++  const __nv_bfloat16* yr = y + std::size_t(local_row) * cols;
++  for (int c = int(threadIdx.x); c < cols; c += 256) {
++    float hv = __bfloat162float(hr[c]);
++    const float yv = __bfloat162float(yr[c]);
++    hv += yv * g[c];
++    hr[c] = __float2bfloat16_rn(hv);
++  }
++}
++
++}  // namespace
++
++void rot_peak_bf16(const __nv_bfloat16* x, int rows, int cols, float* rot_out, float* peak_out,
++                   cudaStream_t stream) {
++  if (rows <= 0) return;
++  if (cols % 256 != 0) throw std::runtime_error("rot_peak_bf16: cols must be multiple of 256");
++  if (rot_out) {
++    rot_peak_kernel<true><<<rows, k_warps * 32, 0, stream>>>(x, cols, rot_out, peak_out);
++  } else {
++    rot_peak_kernel<false><<<rows, k_warps * 32, 0, stream>>>(x, cols, nullptr, peak_out);
++  }
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void quant_rot_with_peak(const float* rot, const float* global_peak, int8_t* codes, float* out_scale,
++                         int rows, int cols, cudaStream_t stream) {
++  if (rows <= 0) return;
++  if (cols % 16 != 0) throw std::runtime_error("quant_rot_with_peak: cols must be multiple of 16");
++  quant_rot_ext_kernel<<<rows, 128, 0, stream>>>(rot, global_peak, codes, out_scale, cols);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void quant_bf16_with_peak(const __nv_bfloat16* x, const float* global_peak, int8_t* codes, float* out_scale,
++                          int rows, int cols, cudaStream_t stream) {
++  if (rows <= 0) return;
++  if (cols % 256 != 0) throw std::runtime_error("quant_bf16_with_peak: cols must be multiple of 256");
++  quant_bf16_ext_kernel<<<rows, k_warps * 32, 0, stream>>>(x, global_peak, codes, out_scale, cols);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void max_peaks(const float* a, const float* b, float* out, int n, cudaStream_t stream) {
++  if (n <= 0) return;
++  max_peaks_kernel<<<(n + 255) / 256, 256, 0, stream>>>(a, b, out, n);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void gemm_sm75_probe(const int8_t* x_codes, const float* x_scale, const int8_t* w_codes, const float* w_scale,
++                     int m, int n, int k, void* out, int out_kind, cudaStream_t stream) {
++  if (m == 0 || n == 0 || k == 0) return;
++  const int k_bn = 128;
++  cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<4> swizzle;
++  const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, k_bn, 64}, 1);
++  const dim3 grid = swizzle.get_grid_shape(grid_shape);
++  const int log_tile = swizzle.get_log_tile(grid_shape);
++  const bool fast_k = (k & 63) == 0 && kernels::is_aligned16(x_codes) && kernels::is_aligned16(w_codes);
++  auto launch_for = [&](auto fk_tag, auto ok_tag) {
++    constexpr bool fk = decltype(fk_tag)::value;
++    constexpr int ok = decltype(ok_tag)::value;
++    constexpr auto fn = probe_gemm_kernel<fk, ok>;
++    kernels::configure_smem<fn, true>(0);
++    fn<<<grid, 256, 0, stream>>>(m, n, k, x_codes, x_scale, w_codes, w_scale,
++                                 static_cast<const __nv_bfloat16*>(nullptr), out, log_tile);
++  };
++  kernels::dispatch_bool(fast_k, [&](auto fk) {
++    if (out_kind == 0) launch_for(fk, std::integral_constant<int, 0>{});
++    else if (out_kind == 1) launch_for(fk, std::integral_constant<int, 1>{});
++    else if (out_kind == 2) launch_for(fk, std::integral_constant<int, 2>{});
++    else throw std::runtime_error("gemm_sm75_probe: bad out_kind");
++  });
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void reduce_i32_epilogue(const int32_t* local_acc, const int32_t* peer_acc, int32_t* sum_i32_out,
++                         const float* x_scale, const float* w_scale, __nv_bfloat16* y_out, int m, int cols,
++                         bool has_peer, cudaStream_t stream) {
++  if (m <= 0) return;
++  reduce_i32_row_kernel<<<m, 512, 0, stream>>>(local_acc, peer_acc, sum_i32_out, x_scale, w_scale, y_out, cols,
++                                               has_peer, sum_i32_out != nullptr);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void reduce_bf16_sum(const __nv_bfloat16* local_y, const __nv_bfloat16* peer_y, __nv_bfloat16* y_out,
++                     int m, int cols, cudaStream_t stream) {
++  if (m <= 0) return;
++  reduce_bf16_row_kernel<<<m, 256, 0, stream>>>(local_y, peer_y, y_out, cols);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void reduce_fp32_sum(const float* local_y, const float* peer_y, __nv_bfloat16* y_out, int m, int cols,
++                     cudaStream_t stream) {
++  if (m <= 0) return;
++  reduce_fp32_row_kernel<<<m, 256, 0, stream>>>(local_y, peer_y, y_out, cols);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++void gate_add_bf16(__nv_bfloat16* h, const __nv_bfloat16* y, const float* gate_scale, int stride,
++                   const void* ranges, int count, const int32_t* row_mod, int begin, int rows, int cols,
++                   cudaStream_t stream) {
++  if (rows <= 0) return;
++  gate_add_row_kernel<<<rows, 256, 0, stream>>>(
++      h, y, gate_scale, stride, static_cast<const norm::Range*>(ranges), count, row_mod, begin, cols);
++  CUDA_CHECK(cudaGetLastError());
++}
++
++}  // namespace tela::tp_reduce
+--- /dev/null
++++ b/native/src/kernels/linear/tp_reduce.h
+@@ -0,0 +1,52 @@
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#include <cstdint>
++
++namespace tela::tp_reduce {
++
++// Computes per-row local FP32 peak after ConvRot (rotate_group16 per 16-col group).
++// Optionally stores the rotated FP32 values to rot_out [rows, cols].
++void rot_peak_bf16(const __nv_bfloat16* x, int rows, int cols, float* rot_out, float* peak_out,
++                   cudaStream_t stream);
++
++// Q-A: quantize pre-rotated FP32 values using external global peak (per row).
++void quant_rot_with_peak(const float* rot, const float* global_peak, int8_t* codes, float* out_scale,
++                         int rows, int cols, cudaStream_t stream);
++
++// Q-B: re-read BF16, re-run rotate_group16, quantize with external global peak.
++void quant_bf16_with_peak(const __nv_bfloat16* x, const float* global_peak, int8_t* codes, float* out_scale,
++                          int rows, int cols, cudaStream_t stream);
++
++// Elementwise max of two peak vectors.
++void max_peaks(const float* a, const float* b, float* out, int n, cudaStream_t stream);
++
++// sm_75 INT8 GEMM for arbitrary output kind:
++//   out_kind 0 -> BF16 (matches int8_sm75 plain epilogue)
++//   out_kind 1 -> raw INT32 accumulator (no scaling, no rounding)
++//   out_kind 2 -> FP32 dequant float(acc) * x_scale[row] * w_scale[col]
++void gemm_sm75_probe(const int8_t* x_codes, const float* x_scale, const int8_t* w_codes, const float* w_scale,
++                     int m, int n, int k, void* out, int out_kind, cudaStream_t stream);
++
++// Sum INT32 partials (int32_t sum = local + peer) and run single BF16 dequant epilogue.
++// If has_peer is false, uses local_acc only. If sum_i32_out != nullptr, also writes exact int32 sum.
++void reduce_i32_epilogue(const int32_t* local_acc, const int32_t* peer_acc, int32_t* sum_i32_out,
++                         const float* x_scale, const float* w_scale, __nv_bfloat16* y_out, int m, int cols,
++                         bool has_peer, cudaStream_t stream);
++
++// Sum two BF16 partials via FP32 add then BF16 RN. If peer is nullptr, pass-through local.
++void reduce_bf16_sum(const __nv_bfloat16* local_y, const __nv_bfloat16* peer_y, __nv_bfloat16* y_out,
++                     int m, int cols, cudaStream_t stream);
++
++// Sum two FP32 partials (or one if peer==nullptr) and round once to BF16.
++void reduce_fp32_sum(const float* local_y, const float* peer_y, __nv_bfloat16* y_out, int m, int cols,
++                     cudaStream_t stream);
++
++// Fuse BF16 partial -> Y and gate add into h: h[row,c] = bf16(float(h[row,c]) + float(y[row,c])*gate[row,c]).
++// Only used if A/B baseline shows fused multiply_gate differs from nn::add_gated.
++void gate_add_bf16(__nv_bfloat16* h, const __nv_bfloat16* y, const float* gate_scale, int stride,
++                   const void* ranges, int count, const int32_t* row_mod, int begin, int rows, int cols,
++                   cudaStream_t stream);
++
++}  // namespace tela::tp_reduce
+--- /dev/null
++++ b/native/src/models/h3/dit_capture_hook.inc
+@@ -0,0 +1,349 @@
++// Isolated capture hook included only into /opt/tela-tp-src .../models/h3/dit.cpp.
++// Inert unless TELA_TP_CAPTURE_DIR is set. Writes metadata last per sample.
++
++static std::set<int> tp_cap_parse_ints(const char* s, const char* dflt) {
++  std::set<int> out;
++  std::string text = (s && *s) ? std::string(s) : std::string(dflt);
++  std::size_t pos = 0;
++  while (pos < text.size()) {
++    std::size_t comma = text.find(',', pos);
++    if (comma == std::string::npos) comma = text.size();
++    if (comma > pos) out.insert(std::stoi(text.substr(pos, comma - pos)));
++    pos = comma + 1;
++  }
++  return out;
++}
++
++static bool tp_cap_enabled() { return std::getenv("TELA_TP_CAPTURE_DIR") != nullptr; }
++
++static const std::set<int>& tp_cap_blocks() {
++  static const std::set<int> v = tp_cap_parse_ints(std::getenv("TELA_TP_CAPTURE_BLOCKS"), "0,24,25,49");
++  return v;
++}
++
++static const std::set<int>& tp_cap_evals() {
++  static const std::set<int> v = tp_cap_parse_ints(std::getenv("TELA_TP_CAPTURE_EVALS"), "0,3");
++  return v;
++}
++
++static std::set<std::pair<int, int>>& tp_cap_done_set() {
++  static std::set<std::pair<int, int>> s;
++  return s;
++}
++
++static void tp_cap_write_file(const std::filesystem::path& p, const void* data, std::size_t bytes) {
++  std::ofstream f(p, std::ios::binary | std::ios::trunc);
++  if (!f) throw std::runtime_error("tp capture: cannot open " + p.string());
++  if (bytes > 0) f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(bytes));
++  f.close();
++}
++
++static void tp_cap_write_json(const std::filesystem::path& p, const nlohmann::json& j) {
++  std::ofstream f(p, std::ios::trunc);
++  if (!f) throw std::runtime_error("tp capture: cannot open " + p.string());
++  f << j.dump(2);
++  f.close();
++}
++
++static std::vector<std::int32_t> tp_cap_max_mod(const std::int32_t* row_mod, const norm::Range* ranges, int count,
++                                                int total_rows, cudaStream_t stream, int* out_max_mod) {
++  std::vector<std::int32_t> h_rm;
++  int max_mod = 0;
++  if (row_mod) {
++    h_rm.resize(total_rows);
++    CUDA_CHECK(cudaMemcpyAsync(h_rm.data(), row_mod, sizeof(std::int32_t) * total_rows, cudaMemcpyDeviceToHost,
++                               stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    for (int v : h_rm) max_mod = std::max(max_mod, int(v));
++  }
++  if (ranges && count > 0) {
++    std::vector<norm::Range> hr(count);
++    CUDA_CHECK(cudaMemcpyAsync(hr.data(), ranges, sizeof(norm::Range) * count, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    for (const auto& r : hr) max_mod = std::max(max_mod, r.mod);
++  }
++  if (max_mod < 0 || max_mod > 4096) throw std::runtime_error("tp capture: unexpected max_mod=" + std::to_string(max_mod));
++  *out_max_mod = max_mod;
++  return h_rm;
++}
++
++static void tp_cap_dump_compact_rows(const void* src_table, int orig_stride, int num_mods, int cols,
++                                     cudaStream_t stream, const std::filesystem::path& out_path) {
++  std::vector<float> host(std::size_t(num_mods) * cols, 0.f);
++  for (int m = 0; m < num_mods; ++m) {
++    const float* src = static_cast<const float*>(src_table) + std::size_t(m) * orig_stride;
++    CUDA_CHECK(cudaMemcpyAsync(host.data() + std::size_t(m) * cols, src, sizeof(float) * cols,
++                               cudaMemcpyDeviceToHost, stream));
++  }
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++  tp_cap_write_file(out_path, host.data(), host.size() * sizeof(float));
++}
++
++struct TpCapCall {
++  bool active = false;
++  int block = 0, step = 0, rows = 0;
++  std::filesystem::path dir;
++  nlohmann::json meta;
++};
++
++static TpCapCall tp_cap_pre(Model& model, int block_idx, int step_idx, const nn::Mlp& mlp,
++                            const nn::AdaNorm& norm2, const nn::Gate& gate, int total_rows, bool fuse_gate,
++                            bool ref_active, bool liteca_on, int swiglu_chunk, cudaStream_t stream) {
++  TpCapCall out{};
++  if (!tp_cap_enabled()) return out;
++  if (block_idx >= block_count) return out;
++  if (!tp_cap_blocks().count(block_idx) || !tp_cap_evals().count(step_idx)) return out;
++  if (tp_cap_done_set().count({block_idx, step_idx})) return out;
++
++  out.active = true;
++  out.block = block_idx;
++  out.step = step_idx;
++  out.rows = total_rows;
++  const int hidden_c = hidden;
++  out.dir = std::filesystem::path(std::getenv("TELA_TP_CAPTURE_DIR")) / ("b" + std::to_string(block_idx) + "_s" +
++                                                                        std::to_string(step_idx));
++  std::filesystem::create_directories(out.dir);
++
++  // h_before
++  std::vector<__nv_bfloat16> h_before(std::size_t(total_rows) * hidden_c);
++  CUDA_CHECK(cudaMemcpyAsync(h_before.data(), gate.h.data, h_before.size() * sizeof(__nv_bfloat16),
++                             cudaMemcpyDeviceToHost, stream));
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++  tp_cap_write_file(out.dir / "h_before.bin", h_before.data(), h_before.size() * sizeof(__nv_bfloat16));
++
++  // Exact production FC1 input codes via quantize_norm on global row offsets, in chunks.
++  const int chunk = mlp.fused_chunk_rows > 0 ? std::min(mlp.fused_chunk_rows, total_rows)
++                                              : std::min(4096, total_rows);
++  std::vector<std::int8_t> codes_all(std::size_t(total_rows) * hidden_c);
++  std::vector<float> scale_all(total_rows);
++  void* ws_dev = nullptr;
++  const std::size_t ws_bytes = linear::coded_bytes(linear::Format::int8, linear::Input::plain, chunk, hidden_c,
++                                                   mlp.fc1.path);
++  CUDA_CHECK(cudaMalloc(&ws_dev, ws_bytes));
++  for (int r0 = 0; r0 < total_rows; r0 += chunk) {
++    const int nc = std::min(chunk, total_rows - r0);
++    linear::Coded cc = linear::quantize_norm(linear::Format::int8, mlp.fc1.path, norm2.raw(),
++                                             const_cast<__nv_bfloat16*>(gate.h.data), r0, nc, hidden_c, ws_dev,
++                                             stream, &mlp.fc1.w, nullptr);
++    CUDA_CHECK(cudaMemcpyAsync(codes_all.data() + std::size_t(r0) * hidden_c, cc.codes,
++                               std::size_t(nc) * hidden_c, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaMemcpyAsync(scale_all.data() + r0, cc.scale, std::size_t(nc) * sizeof(float),
++                               cudaMemcpyDeviceToHost, stream));
++  }
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++  CUDA_CHECK(cudaFree(ws_dev));
++  tp_cap_write_file(out.dir / "fc1_codes.bin", codes_all.data(), codes_all.size());
++  tp_cap_write_file(out.dir / "fc1_scale.bin", scale_all.data(), scale_all.size() * sizeof(float));
++
++  // Modulation tables compacted to stride = hidden (per referenced mod row).
++  int max_mod = 0;
++  std::vector<std::int32_t> h_rm = tp_cap_max_mod(gate.row_mod, gate.ranges, gate.count, total_rows, stream, &max_mod);
++  const int num_mods = max_mod + 1;
++  if (norm2.weight) {
++    std::vector<__nv_bfloat16> nw(hidden_c);
++    CUDA_CHECK(cudaMemcpyAsync(nw.data(), norm2.weight, sizeof(__nv_bfloat16) * hidden_c, cudaMemcpyDeviceToHost,
++                               stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(out.dir / "norm_weight.bin", nw.data(), nw.size() * sizeof(__nv_bfloat16));
++  }
++  if (norm2.shift)
++    tp_cap_dump_compact_rows(norm2.shift, norm2.stride, num_mods, hidden_c, stream, out.dir / "norm_shift.bin");
++  if (norm2.scale)
++    tp_cap_dump_compact_rows(norm2.scale, norm2.stride, num_mods, hidden_c, stream, out.dir / "norm_scale.bin");
++  if (gate.scale)
++    tp_cap_dump_compact_rows(gate.scale, gate.stride, num_mods, hidden_c, stream, out.dir / "gate_scale.bin");
++  if (!h_rm.empty()) tp_cap_write_file(out.dir / "row_mod.bin", h_rm.data(), h_rm.size() * sizeof(std::int32_t));
++  if (gate.ranges && gate.count > 0) {
++    std::vector<norm::Range> hr(gate.count);
++    CUDA_CHECK(cudaMemcpyAsync(hr.data(), gate.ranges, sizeof(norm::Range) * gate.count, cudaMemcpyDeviceToHost,
++                               stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(out.dir / "ranges.bin", hr.data(), hr.size() * sizeof(norm::Range));
++  }
++
++  out.meta = {
++      {"block", block_idx},          {"step", step_idx},
++      {"rows", total_rows},          {"hidden", hidden_c},
++      {"ffn", ffn},                  {"num_mods", num_mods},
++      {"norm_eps", norm2.eps},       {"norm_stride_orig", norm2.stride},
++      {"norm_count", norm2.count},   {"norm_center_mean", norm2.center_mean},
++      {"norm_has_shift", norm2.shift != nullptr}, {"norm_has_scale", norm2.scale != nullptr},
++      {"gate_count", gate.count},    {"gate_begin", gate.begin},
++      {"gate_stride_orig", gate.stride}, {"has_row_mod", gate.row_mod != nullptr},
++      {"row_mod_rows", h_rm.size()}, {"swiglu_chunk", swiglu_chunk},
++      {"mlp_chunk_rows", mlp.chunk_rows}, {"mlp_fused_chunk_rows", mlp.fused_chunk_rows},
++      {"swiglu_quant_flag", mlp.swiglu_quant}, {"fuse_gate", fuse_gate},
++      {"fc1_format", int(mlp.fc1.format)}, {"fc2_format", int(mlp.fc2.format)},
++      {"fc1_path", int(mlp.fc1.path)},     {"fc2_path", int(mlp.fc2.path)},
++      {"fc1_bias", mlp.fc1.w.bias != nullptr}, {"fc2_bias", mlp.fc2.w.bias != nullptr},
++      {"ref_active", ref_active},   {"liteca_on", liteca_on},
++      {"hessian_capture", static_cast<bool>(model.hessian_capture)},
++      {"mgpu_device2", model.mgpu_device2}, {"tap_active", false},
++      {"chunk_used_for_capture", chunk},
++  };
++  return out;
++}
++
++static void tp_cap_post(const TpCapCall& cap, const __nv_bfloat16* h_after_ptr, cudaStream_t stream) {
++  if (!cap.active) return;
++  std::vector<__nv_bfloat16> h_after(std::size_t(cap.rows) * hidden);
++  CUDA_CHECK(cudaMemcpyAsync(h_after.data(), h_after_ptr, h_after.size() * sizeof(__nv_bfloat16),
++                             cudaMemcpyDeviceToHost, stream));
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++  tp_cap_write_file(cap.dir / "h_after.bin", h_after.data(), h_after.size() * sizeof(__nv_bfloat16));
++  tp_cap_write_json(cap.dir / "meta.json", cap.meta);
++  tp_cap_done_set().insert({cap.block, cap.step});
++  fprintf(stderr, "[tp:capture] wrote block=%d step=%d rows=%d dir=%s\n", cap.block, cap.step, cap.rows,
++          cap.dir.string().c_str());
++}
++
++
++static std::set<std::pair<int, int>>& tp_cap_attn_done_set() {
++  static std::set<std::pair<int, int>> s;
++  return s;
++}
++
++static bool tp_cap_attn_wanted(int block_idx, int step_idx) {
++  return tp_cap_enabled() && block_idx < block_count && tp_cap_blocks().count(block_idx) &&
++         tp_cap_evals().count(step_idx) && !tp_cap_attn_done_set().count({block_idx, step_idx});
++}
++
++// C2 capture pre-attention (MUST run before attention updates qkv_stats/qkv_stats_valid):
++// block input h, norm1/attn_gate tables, rope, q/k norm, pre-run qkv_stats + has_lagged, dense order.
++static void tp_cap_attn_pre(Model& model, int block_idx, int step_idx, const attn::Rows& rows,
++                            const __nv_bfloat16* h_in, const float* table, const norm::Range* ranges,
++                            const std::int32_t* row_mod, int count, const Block& block,
++                            const plan::Settings& attention, int total_rows, float eps, cudaStream_t stream) {
++  if (!tp_cap_attn_wanted(block_idx, step_idx)) return;
++  Buffers& b = model.buffers;
++  const int n = rows.active_rows;
++  const int hidden_c = hidden;
++  const int k_inner_c = k_inner;
++  const int heads_c = heads;
++  const int hd = attn::head_dim;
++  const std::filesystem::path dir = std::filesystem::path(std::getenv("TELA_TP_CAPTURE_DIR")) /
++                                    ("b" + std::to_string(block_idx) + "_s" + std::to_string(step_idx));
++  std::filesystem::create_directories(dir);
++  constexpr int stride_c = 6 * hidden;
++
++  {
++    std::vector<__nv_bfloat16> buf(std::size_t(n) * hidden_c);
++    CUDA_CHECK(cudaMemcpyAsync(buf.data(), h_in, buf.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "h_block_in.bin", buf.data(), buf.size() * sizeof(__nv_bfloat16));
++  }
++  int max_mod = 0;
++  std::vector<std::int32_t> h_rm = tp_cap_max_mod(row_mod, ranges, count, n, stream, &max_mod);
++  (void)h_rm;
++  const int num_mods = max_mod + 1;
++  tp_cap_dump_compact_rows(table, stride_c, num_mods, hidden_c, stream, dir / "norm1_shift.bin");
++  tp_cap_dump_compact_rows(table + hidden_c, stride_c, num_mods, hidden_c, stream, dir / "norm1_scale.bin");
++  tp_cap_dump_compact_rows(table + 2 * hidden_c, stride_c, num_mods, hidden_c, stream, dir / "attn_gate_scale.bin");
++  if (block.norm1) {
++    std::vector<__nv_bfloat16> nw(hidden_c);
++    CUDA_CHECK(cudaMemcpyAsync(nw.data(), block.norm1, sizeof(__nv_bfloat16) * hidden_c, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "norm1_weight.bin", nw.data(), nw.size() * sizeof(__nv_bfloat16));
++  }
++  if (block.q_norm) {
++    std::vector<__nv_bfloat16> qn(hd);
++    CUDA_CHECK(cudaMemcpyAsync(qn.data(), block.q_norm, sizeof(__nv_bfloat16) * hd, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "q_norm.bin", qn.data(), qn.size() * sizeof(__nv_bfloat16));
++  }
++  if (block.k_norm) {
++    std::vector<__nv_bfloat16> kn(hd);
++    CUDA_CHECK(cudaMemcpyAsync(kn.data(), block.k_norm, sizeof(__nv_bfloat16) * hd, cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "k_norm.bin", kn.data(), kn.size() * sizeof(__nv_bfloat16));
++  }
++  const std::size_t rope_elems = std::size_t(total_rows) * 3 * rope_freqs * 4;
++  {
++    std::vector<__nv_bfloat16> rb(rope_elems);
++    CUDA_CHECK(cudaMemcpyAsync(rb.data(), b.rope, rope_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "rope.bin", rb.data(), rb.size() * sizeof(__nv_bfloat16));
++  }
++  const int stat_slot = block_idx * k_qkv_branches + b.qkv_cfg_branch;
++  const std::size_t stat_floats = attn::chunked::stats_floats_per_slot(heads_c);
++  const bool has_lagged = b.qkv_stats_valid[stat_slot];
++  {
++    std::vector<float> sb(stat_floats);
++    CUDA_CHECK(cudaMemcpyAsync(sb.data(), b.qkv_stats + std::size_t(stat_slot) * stat_floats,
++                               stat_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "qkv_stats.bin", sb.data(), sb.size() * sizeof(float));
++  }
++  {
++    const std::int32_t* ps = static_cast<const std::int32_t*>(b.plan_state);
++    std::vector<std::int32_t> ord(total_rows), inv(total_rows);
++    CUDA_CHECK(cudaMemcpyAsync(ord.data(), ps, std::size_t(total_rows) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaMemcpyAsync(inv.data(), ps + std::size_t(heads_c) * total_rows,
++                               std::size_t(total_rows) * sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "dense_order.bin", ord.data(), ord.size() * sizeof(std::int32_t));
++    tp_cap_write_file(dir / "dense_inv.bin", inv.data(), inv.size() * sizeof(std::int32_t));
++  }
++  nlohmann::json meta = {
++      {"block", block_idx}, {"step", step_idx}, {"n", n}, {"rows", total_rows},
++      {"hidden", hidden_c}, {"k_inner", k_inner_c}, {"heads", heads_c}, {"head_dim", hd}, {"eps", eps},
++      {"qkv_chunk", b.qkv_chunk}, {"head_groups", b.head_groups}, {"unaliased", b.head_groups > 1},
++      {"qkv_cfg_branch", b.qkv_cfg_branch}, {"stat_slot", stat_slot}, {"has_lagged", has_lagged},
++      {"variant", int(attention.variant)}, {"attn_ws_bytes", b.attn_ws_bytes},
++      {"num_mods", num_mods}, {"rope_elems", rope_elems}, {"rope_freqs", rope_freqs},
++      {"qkv_stats_floats", stat_floats}, {"stats_phase", "pre_run"},
++  };
++  tp_cap_write_json(dir / "meta_attn.json", meta);
++  fprintf(stderr, "[tp:capture_attn_pre] wrote block=%d step=%d n=%d rows=%d qkv_chunk=%d head_groups=%d has_lagged=%d dir=%s\n",
++          block_idx, step_idx, n, total_rows, b.qkv_chunk, b.head_groups, int(has_lagged), dir.string().c_str());
++}
++
++// C2 capture post-attention: attention output + post-run qkv_stats (production after-stats).
++static void tp_cap_attn_post(Model& model, int block_idx, int step_idx, const attn::Rows& rows,
++                             const __nv_bfloat16* attn_out, cudaStream_t stream) {
++  if (!tp_cap_attn_wanted(block_idx, step_idx)) return;
++  Buffers& b = model.buffers;
++  const int n = rows.active_rows;
++  const int k_inner_c = k_inner;
++  const int heads_c = heads;
++  const std::filesystem::path dir = std::filesystem::path(std::getenv("TELA_TP_CAPTURE_DIR")) /
++                                    ("b" + std::to_string(block_idx) + "_s" + std::to_string(step_idx));
++  {
++    std::vector<__nv_bfloat16> buf(std::size_t(n) * k_inner_c);
++    CUDA_CHECK(cudaMemcpyAsync(buf.data(), attn_out, buf.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "attn_out.bin", buf.data(), buf.size() * sizeof(__nv_bfloat16));
++  }
++  const int stat_slot = block_idx * k_qkv_branches + b.qkv_cfg_branch;
++  const std::size_t stat_floats = attn::chunked::stats_floats_per_slot(heads_c);
++  {
++    std::vector<float> sb(stat_floats);
++    CUDA_CHECK(cudaMemcpyAsync(sb.data(), b.qkv_stats + std::size_t(stat_slot) * stat_floats,
++                               stat_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    tp_cap_write_file(dir / "qkv_stats_after.bin", sb.data(), sb.size() * sizeof(float));
++  }
++  tp_cap_write_json(dir / "post_attn.json", nlohmann::json{{"block", block_idx}, {"step", step_idx},
++                                                            {"stats_phase", "post_run"}, {"stats_valid", b.qkv_stats_valid[stat_slot]}});
++  tp_cap_attn_done_set().insert({block_idx, step_idx});
++  fprintf(stderr, "[tp:capture_attn_post] wrote block=%d step=%d n=%d dir=%s\n", block_idx, step_idx, n,
++          dir.string().c_str());
++}
++
++static void tp_cap_maybe_exit() {
++  if (!tp_cap_enabled()) return;
++  if (const char* ex = std::getenv("TELA_TP_CAPTURE_EXIT_WHEN_DONE")) {
++    if (std::string(ex) != "1") return;
++  } else {
++    return;
++  }
++  for (int b : tp_cap_blocks()) {
++    if (b >= block_count) continue;
++    for (int s : tp_cap_evals()) {
++      if (!tp_cap_done_set().count({b, s})) return;
++    }
++  }
++  fprintf(stderr, "TELA_TP_CAPTURE_COMPLETE samples=%zu\n", tp_cap_done_set().size());
++  fflush(nullptr);
++  std::_Exit(0);
++}
+--- /dev/null
++++ b/native/src/models/h3/dit_tp.cpp
+@@ -0,0 +1,1865 @@
++#include "models/h3/dit_tp.h"
++
++#include "core/check.h"
++#include "core/duty.h"
++#include "core/log.h"
++#include "core/math.h"
++#include "kernels/attn/attn.h"
++#include "kernels/attn/chunked.h"
++#include "kernels/attn/phases.h"
++#include "kernels/linear/linear.h"
++#include "kernels/linear/tp_reduce.h"
++#include "kernels/norm/norm.h"
++#include "models/h3/dit_weights_internal.h"
++#include "plan/plan.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <functional>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tela::model {
++
++[[noreturn]] void tp_unsupported(const std::string& option, const std::string& value) {
++  throw std::runtime_error("TELA_TP_UNSUPPORTED: " + option + "=" + value +
++                           " is not supported by TP2 C3 eager backend.");
++}
++
++namespace {
++
++constexpr int k_hidden = hidden;
++constexpr int k_k_inner = heads * head_dim;
++constexpr int k_qkv_rows = 3 * k_k_inner;
++constexpr int k_local_k = k_tp_local_k;
++constexpr int k_local_ffn = k_tp_local_ffn;
++constexpr int k_adaln_rows = modalities * 6 * hidden;
++constexpr int k_adaln_cols = curve_dim;
++constexpr int k_stats_slot_floats = int(attn::chunked::stats_floats_per_slot(k_tp_local_heads));
++
++void ck(cudaError_t e, const char* what, TpRuntime* tp = nullptr) {
++  if (e == cudaSuccess) return;
++  std::string msg = std::string("TELA_TP_CUDA_ERROR: ") + what + ": " + cudaGetErrorString(e);
++  if (tp != nullptr) {
++    tp->aborted = true;
++    tp->abort_reason = msg;
++  }
++  throw std::runtime_error(msg);
++}
++
++void ck_dev(int d, const char* what, TpRuntime* tp = nullptr) { ck(cudaSetDevice(d), what, tp); }
++
++std::size_t round_up_256(std::size_t n) { return (n + 255u) & ~std::size_t(255u); }
++
++double now_ms() {
++  using clock = std::chrono::steady_clock;
++  return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
++}
++
++std::int64_t now_ns() {
++  using clock = std::chrono::steady_clock;
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
++}
++
++std::string env_str(const char* key) {
++  const char* v = std::getenv(key);
++  return v ? std::string(v) : std::string();
++}
++
++bool env_flag(const char* key, bool def) {
++  const char* v = std::getenv(key);
++  if (!v || !*v) return def;
++  return std::strcmp(v, "0") != 0;
++}
++
++int env_int(const char* key, int def) {
++  const char* v = std::getenv(key);
++  if (!v || !*v) return def;
++  char* end = nullptr;
++  const long x = std::strtol(v, &end, 10);
++  if (end == v || *end != '\0') tp_unsupported(key, v);
++  return int(x);
++}
++
++std::vector<int> parse_index_list(const std::string& s, const char* key) {
++  std::vector<int> out;
++  if (s.empty()) return out;
++  if (s == "all") {
++    out.push_back(-1);
++    return out;
++  }
++  std::size_t pos = 0;
++  while (pos <= s.size()) {
++    const std::size_t comma = s.find(',', pos);
++    const std::string part = s.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
++    if (!part.empty()) {
++      char* end = nullptr;
++      const long x = std::strtol(part.c_str(), &end, 10);
++      if (end == part.c_str() || *end != '\0' || x < 0) tp_unsupported(key, part);
++      out.push_back(int(x));
++    }
++    if (comma == std::string::npos) break;
++    pos = comma + 1;
++  }
++  return out;
++}
++
++bool list_contains(const std::vector<int>& v, int x) {
++  if (v.empty()) return false;
++  if (v.size() == 1 && v[0] < 0) return true;
++  return std::find(v.begin(), v.end(), x) != v.end();
++}
++
++std::uint64_t fnv1a64(const void* data, std::size_t bytes) {
++  const auto* p = static_cast<const std::uint8_t*>(data);
++  std::uint64_t h = 1469598103934665603ull;
++  std::size_t i = 0;
++  for (; i + 8 <= bytes; i += 8) {
++    std::uint64_t w = 0;
++    std::memcpy(&w, p + i, 8);
++    h ^= w;
++    h *= 1099511628211ull;
++  }
++  for (; i < bytes; ++i) {
++    h ^= p[i];
++    h *= 1099511628211ull;
++  }
++  return h;
++}
++
++std::string hex64(std::uint64_t v) {
++  char buf[32];
++  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
++  return std::string(buf);
++}
++
++std::string json_num(double v) {
++  char buf[64];
++  std::snprintf(buf, sizeof(buf), "%.4f", v);
++  return std::string(buf);
++}
++
++void wd_arm(TpRuntime& tp, int ms) {
++  tp.watchdog_deadline_ns.store(now_ns() + std::int64_t(ms) * 1000000LL, std::memory_order_release);
++}
++
++void wd_disarm(TpRuntime& tp) { tp.watchdog_deadline_ns.store(0, std::memory_order_release); }
++
++void sample_mem(TpRuntime& tp, double out_mib[2]) {
++  for (int d = 0; d < k_tp_cards; ++d) {
++    ck_dev(d, "cudaSetDevice(sample_mem)", &tp);
++    std::size_t free_b = 0, total_b = 0;
++    ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", &tp);
++    out_mib[d] = double(total_b - free_b) / (1024.0 * 1024.0);
++  }
++  ck_dev(0, "cudaSetDevice(sample_mem)", &tp);
++}
++
++void parse_env(TpRuntime& tp) {
++  const std::string mode = env_str("TELA_TP_MODE");
++  if (mode.empty() || mode == "0" || mode == "correctness") {
++    tp.mode = 0;
++  } else if (mode == "1" || mode == "profiling") {
++    tp.mode = 1;
++  } else if (mode == "2" || mode == "performance") {
++    tp.mode = 2;
++  } else {
++    tp_unsupported("TELA_TP_MODE", mode);
++  }
++  tp.block_timeout_ms = env_int("TELA_TP_BLOCK_TIMEOUT_MS", 60000);
++  if (tp.block_timeout_ms <= 0) tp_unsupported("TELA_TP_BLOCK_TIMEOUT_MS", std::to_string(tp.block_timeout_ms));
++  tp.test_fail_rank = env_int("TELA_TP_TEST_FAIL_RANK", -1);
++  tp.test_fail_block = env_int("TELA_TP_TEST_FAIL_BLOCK", -1);
++  tp.w1_verify = env_flag("TELA_TP_W1_VERIFY", true);
++  tp.w1_out = env_str("TELA_TP_W1_OUT");
++  tp.perf_out = env_str("TELA_TP_PERF_OUT");
++  tp.mem_out = env_str("TELA_TP_MEM_OUT");
++  tp.digest_dir = env_str("TELA_TP_TP_DUMP_DIR");
++  const std::string digest_out = env_str("TELA_TP_TP_DIGEST_OUT");
++  tp.digest_enabled = !tp.digest_dir.empty() && env_flag("TELA_TP_TP_HASH", true);
++  if (!digest_out.empty()) {
++    tp.digest_enabled = true;
++    if (tp.digest_dir.empty()) tp.digest_dir = std::filesystem::path(digest_out).parent_path().string();
++  }
++  tp.dump_blocks = parse_index_list(env_str("TELA_TP_TP_DUMP_BLOCKS"), "TELA_TP_TP_DUMP_BLOCKS");
++  tp.dump_evals = parse_index_list(env_str("TELA_TP_TP_DUMP_EVALS"), "TELA_TP_TP_DUMP_EVALS");
++  if (tp.dump_evals.empty()) tp.dump_evals.push_back(0);
++  tp.hash_rank1 = env_flag("TELA_TP_TP_HASH_RANK1", false);
++  tp.only_block = env_int("TELA_TP_ONLY_BLOCK", -1);
++  if (tp.only_block < -1 || tp.only_block >= block_count) tp_unsupported("TELA_TP_ONLY_BLOCK", std::to_string(tp.only_block));
++  tp.init_h_path = env_str("TELA_TP_INIT_H");
++  if (!tp.digest_dir.empty() && tp.digest_enabled) {
++    std::error_code ec;
++    std::filesystem::create_directories(tp.digest_dir, ec);
++  }
++}
++
++void dump_mem_json(TpRuntime& tp) {
++  if (tp.mem_out.empty()) return;
++  std::ofstream f(tp.mem_out, std::ios::out | std::ios::trunc);
++  if (!f) return;
++  std::uint64_t scratch_bytes[2] = {0, 0};
++  std::vector<std::pair<std::string, std::array<std::uint64_t, 2>>> breakdown;
++  auto add = [&](const char* name, const TpDevBuf& b) {
++    if (b.dev >= 0 && b.dev < k_tp_cards) {
++      scratch_bytes[b.dev] += b.bytes;
++      std::array<std::uint64_t, 2> pair_bytes = {0, 0};
++      pair_bytes[b.dev] = b.bytes;
++      breakdown.push_back({std::string(name) + "_r" + std::to_string(b.dev), pair_bytes});
++    }
++  };
++  add("h1", tp.h1); add("rope1", tp.rope1); add("curve1", tp.curve1);
++  add("ranges1", tp.ranges1); add("row_mod1", tp.row_mod1); add("adaln1", tp.adaln1);
++  for (int d = 0; d < k_tp_cards; ++d) {
++    add("out_local", tp.out_local[d]); add("ws_dense", tp.ws_dense[d]);
++    add("qb", tp.qb[d]); add("kb", tp.kb[d]); add("vb", tp.vb[d]); add("ws_q", tp.ws_q[d]);
++    add("rot", tp.rot[d]); add("pk_l", tp.pk_l[d]); add("pk_g", tp.pk_g[d]);
++    add("scale", tp.scale[d]); add("codes", tp.codes[d]); add("acc", tp.acc[d]);
++    add("y_chunk", tp.y_chunk[d]); add("act_l", tp.act_l[d]); add("rot_l", tp.rot_l[d]);
++    add("pk_ll", tp.pk_ll[d]); add("pk_peer_l", tp.pk_peer_l[d]); add("pk_g_l", tp.pk_g_l[d]);
++    add("scale_l", tp.scale_l[d]); add("codes_l", tp.codes_l[d]);
++    add("part_a", tp.part_a[d]); add("part_recv", tp.part_recv[d]);
++    add("y_work", tp.y_work[d]); add("stats", tp.stats[d]); add("v_next", tp.v_next[d]); add("order", tp.order[d]);
++  }
++  for (int d = 0; d < k_tp_cards; ++d) {
++    if (scratch_bytes[d] != 0) tp.last_scratch_bytes[d] = scratch_bytes[d];
++    if (tp.weights[d].arena.bytes != 0) tp.last_arena_bytes[d] = tp.weights[d].arena.bytes;
++  }
++  f << "{\n";
++  f << "  \"points\": [\n";
++  for (std::size_t i = 0; i < tp.mem_points.size(); ++i) {
++    const auto& pt = tp.mem_points[i];
++    f << "    {\"tag\": \"" << pt.first << "\", \"used_mib\": [" << json_num(pt.second[0]) << ", "
++      << json_num(pt.second[1]) << "]}" << (i + 1 < tp.mem_points.size() ? "," : "") << "\n";
++  }
++  f << "  ],\n";
++  f << "  \"load_peak_mib\": [" << json_num(tp.mem.load_peak_mib[0]) << ", " << json_num(tp.mem.load_peak_mib[1]) << "],\n";
++  f << "  \"load_steady_mib\": [" << json_num(tp.mem.load_steady_mib[0]) << ", " << json_num(tp.mem.load_steady_mib[1]) << "],\n";
++  f << "  \"prepare_peak_mib\": [" << json_num(tp.mem.prepare_peak_mib[0]) << ", " << json_num(tp.mem.prepare_peak_mib[1]) << "],\n";
++  f << "  \"prepare_steady_mib\": [" << json_num(tp.mem.prepare_steady_mib[0]) << ", " << json_num(tp.mem.prepare_steady_mib[1]) << "],\n";
++  f << "  \"run_peak_mib\": [" << json_num(tp.mem.run_peak_mib[0]) << ", " << json_num(tp.mem.run_peak_mib[1]) << "],\n";
++  f << "  \"non_dit_peak_mib\": [" << json_num(tp.mem.non_dit_peak_mib[0]) << ", " << json_num(tp.mem.non_dit_peak_mib[1]) << "],\n";
++  f << "  \"arena_bytes\": [" << tp.last_arena_bytes[0] << ", " << tp.last_arena_bytes[1] << "],\n";
++  f << "  \"scratch_bytes\": [" << tp.last_scratch_bytes[0] << ", " << tp.last_scratch_bytes[1] << "],\n";
++  f << "  \"scratch_breakdown\": {\n";
++  for (std::size_t i = 0; i < breakdown.size(); ++i) {
++    const auto& e = breakdown[i];
++    f << "    \"" << e.first << "\": [" << e.second[0] << ", " << e.second[1] << "]"
++      << (i + 1 < breakdown.size() ? "," : "") << "\n";
++  }
++  f << "  }\n";
++  f << "}\n";
++  f.flush();
++}
++
++void dump_perf_json(const TpRuntime& tp) {
++  if (tp.perf_out.empty()) return;
++  std::ofstream f(tp.perf_out, std::ios::out | std::ios::trunc);
++  if (!f) return;
++  auto arr = [&](const std::vector<double>& v) {
++    std::string s = "[";
++    for (std::size_t i = 0; i < v.size(); ++i) {
++      if (i) s += ", ";
++      s += json_num(v[i]);
++    }
++    s += "]";
++    return s;
++  };
++  std::vector<double> sorted = tp.perf.block_wall_ms;
++  double bmin = 0, bmax = 0, bmean = 0, bmed = 0;
++  if (!sorted.empty()) {
++    std::sort(sorted.begin(), sorted.end());
++    bmin = sorted.front();
++    bmax = sorted.back();
++    bmed = sorted[sorted.size() / 2];
++    double sum = 0;
++    for (double v : sorted) sum += v;
++    bmean = sum / double(sorted.size());
++  }
++  f << "{\n";
++  f << "  \"mode\": " << tp.mode << ",\n";
++  f << "  \"rows\": " << tp.cur_rows << ",\n";
++  f << "  \"chunk\": " << tp.cur_chunk << ",\n";
++  f << "  \"eval_count\": " << tp.cur_eval_count << ",\n";
++  f << "  \"only_block\": " << tp.only_block << ",\n";
++  f << "  \"evals_completed\": " << tp.perf.eval_wall_ms.size() << ",\n";
++  f << "  \"eval_wall_ms\": " << arr(tp.perf.eval_wall_ms) << ",\n";
++  f << "  \"eval_blocks_ms\": " << arr(tp.perf.eval_blocks_ms) << ",\n";
++  f << "  \"eval_hcopy_ms\": " << arr(tp.perf.eval_hcopy_ms) << ",\n";
++  f << "  \"eval_attn_ms_rank0\": " << arr(tp.perf.eval_attn_ms[0]) << ",\n";
++  f << "  \"eval_attn_ms_rank1\": " << arr(tp.perf.eval_attn_ms[1]) << ",\n";
++  f << "  \"eval_out_ms_rank0\": " << arr(tp.perf.eval_out_ms[0]) << ",\n";
++  f << "  \"eval_out_ms_rank1\": " << arr(tp.perf.eval_out_ms[1]) << ",\n";
++  f << "  \"eval_mlp_ms_rank0\": " << arr(tp.perf.eval_mlp_ms[0]) << ",\n";
++  f << "  \"eval_mlp_ms_rank1\": " << arr(tp.perf.eval_mlp_ms[1]) << ",\n";
++  f << "  \"eval_barrier_ms\": " << arr(tp.perf.eval_barrier_ms) << ",\n";
++  f << "  \"eval_host_wait_inclusive_ms\": " << arr(tp.perf.eval_barrier_ms) << ",\n";
++  f << "  \"block_wall_ms\": " << arr(tp.perf.block_wall_ms) << ",\n";
++  f << "  \"block_wall_mean_ms\": " << json_num(bmean) << ",\n";
++  f << "  \"block_wall_min_ms\": " << json_num(bmin) << ",\n";
++  f << "  \"block_wall_median_ms\": " << json_num(bmed) << ",\n";
++  f << "  \"block_wall_max_ms\": " << json_num(bmax) << "\n";
++  f << "}\n";
++  f.flush();
++}
++
++void dump_w1_json(const TpRuntime& tp) {
++  if (tp.w1_out.empty()) return;
++  const TpW1Report& r = tp.w1;
++  std::ofstream f(tp.w1_out, std::ios::out | std::ios::trunc);
++  if (!f) return;
++  f << "{\n";
++  f << "  \"ran\": " << (r.ran ? "true" : "false") << ",\n";
++  f << "  \"ok\": " << (r.ok ? "true" : "false") << ",\n";
++  f << "  \"verify\": " << (r.verify ? "true" : "false") << ",\n";
++  f << "  \"blocks_checked\": " << r.blocks_checked << ",\n";
++  f << "  \"tensors_checked\": " << r.tensors_checked << ",\n";
++  f << "  \"code_bytes_checked\": " << r.code_bytes_checked << ",\n";
++  f << "  \"scale_values_checked\": " << r.scale_values_checked << ",\n";
++  f << "  \"norm_bytes_checked\": " << r.norm_bytes_checked << ",\n";
++  f << "  \"adaln_values_checked\": " << r.adaln_values_checked << ",\n";
++  f << "  \"code_mismatch_bytes\": " << r.code_mismatch_bytes << ",\n";
++  f << "  \"scale_mismatch_values\": " << r.scale_mismatch_values << ",\n";
++  f << "  \"norm_mismatch_bytes\": " << r.norm_mismatch_bytes << ",\n";
++  f << "  \"adaln_mismatch_values\": " << r.adaln_mismatch_values << ",\n";
++  f << "  \"full_weight_replicas\": " << r.full_weight_replicas << ",\n";
++  f << "  \"requantized_tensors\": " << r.requantized_tensors << ",\n";
++  f << "  \"rank0_weight_bytes\": " << r.rank0_weight_bytes << ",\n";
++  f << "  \"rank1_weight_bytes\": " << r.rank1_weight_bytes << ",\n";
++  f << "  \"rank0_nonblock_bytes\": " << r.rank0_nonblock_bytes << ",\n";
++  f << "  \"first_mismatch\": \"" << r.first_mismatch << "\"\n";
++  f << "}\n";
++  f.flush();
++}
++
++}  // namespace
++
++void TpDevBuf::alloc(int d, std::size_t b) {
++  free();
++  if (b == 0) {
++    dev = d;
++    return;
++  }
++  int prev = 0;
++  cudaError_t e = cudaGetDevice(&prev);
++  if (e != cudaSuccess) throw std::runtime_error(std::string("TELA_TP_CUDA_ERROR: cudaGetDevice: ") + cudaGetErrorString(e));
++  e = cudaSetDevice(d);
++  if (e != cudaSuccess) throw std::runtime_error(std::string("TELA_TP_CUDA_ERROR: cudaSetDevice: ") + cudaGetErrorString(e));
++  void* p = nullptr;
++  e = cudaMalloc(&p, b);
++  if (e != cudaSuccess) {
++    (void)cudaSetDevice(prev);
++    throw std::runtime_error("TELA_TP_CUDA_ERROR: cudaMalloc dev=" + std::to_string(d) +
++                             " bytes=" + std::to_string(b) + ": " + cudaGetErrorString(e));
++  }
++  dev = d;
++  ptr = p;
++  bytes = b;
++  (void)cudaSetDevice(prev);
++}
++
++void TpDevBuf::free() noexcept {
++  if (ptr == nullptr) {
++    bytes = 0;
++    return;
++  }
++  int prev = 0;
++  (void)cudaGetDevice(&prev);
++  if (dev >= 0) (void)cudaSetDevice(dev);
++  (void)cudaFree(ptr);
++  (void)cudaGetLastError();
++  if (dev >= 0) (void)cudaSetDevice(prev);
++  ptr = nullptr;
++  bytes = 0;
++}
++
++TpRuntime::TpRuntime() {
++  dev[0] = 0;
++  dev[1] = 1;
++  int count = 0;
++  cudaError_t e = cudaGetDeviceCount(&count);
++  if (e != cudaSuccess || count < k_tp_cards) {
++    if (e != cudaSuccess) (void)cudaGetLastError();
++    tp_unsupported("tp_cards", std::to_string(count));
++  }
++  auto make_ev = [](cudaEvent_t* ev, int flags) {
++    const cudaError_t err = cudaEventCreateWithFlags(ev, flags);
++    if (err != cudaSuccess)
++      throw std::runtime_error(std::string("TELA_TP_CUDA_ERROR: cudaEventCreateWithFlags: ") + cudaGetErrorString(err));
++  };
++  try {
++    ck_dev(0, "cudaSetDevice(ctor)");
++    make_ev(&ev_eval_start, cudaEventDisableTiming);
++    ck_dev(1, "cudaSetDevice(ctor)");
++    make_ev(&ev_h_copy_start, cudaEventDefault);
++    make_ev(&ev_h_copy_end, cudaEventDefault);
++    e = cudaStreamCreateWithFlags(&st[1], cudaStreamNonBlocking);
++    if (e != cudaSuccess)
++      throw std::runtime_error(std::string("TELA_TP_CUDA_ERROR: cudaStreamCreateWithFlags: ") + cudaGetErrorString(e));
++    owns_st1 = true;
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(ctor events)");
++      make_ev(&ev_blk_end[d], cudaEventDisableTiming);
++      for (int k = 0; k < 4; ++k) make_ev(&ev_stage[d][k], cudaEventDefault);
++      for (int i = 0; i < k_tp_max_chunks; ++i) {
++        make_ev(&ev_op_pk_prod[d][i], cudaEventDisableTiming);
++        make_ev(&ev_op_pk_cons[d][i], cudaEventDisableTiming);
++        make_ev(&ev_op_acc_prod[d][i], cudaEventDisableTiming);
++        make_ev(&ev_op_acc_cons[d][i], cudaEventDisableTiming);
++        make_ev(&ev_mlp_pk_prod[d][i], cudaEventDisableTiming);
++        make_ev(&ev_mlp_pk_cons[d][i], cudaEventDisableTiming);
++        make_ev(&ev_mlp_pt_prod[d][i], cudaEventDisableTiming);
++        make_ev(&ev_mlp_pt_cons[d][i], cudaEventDisableTiming);
++      }
++    }
++    int can01 = 0, can10 = 0;
++    ck_dev(0, "cudaSetDevice(p2p)");
++    ck(cudaDeviceCanAccessPeer(&can01, 0, 1), "cudaDeviceCanAccessPeer(0,1)");
++    ck_dev(1, "cudaSetDevice(p2p)");
++    ck(cudaDeviceCanAccessPeer(&can10, 1, 0), "cudaDeviceCanAccessPeer(1,0)");
++    if (!can01 || !can10) tp_unsupported("p2p", "0");
++    // M01: both device contexts + stream/events created, before P2P enable.
++    {
++      double m[2] = {0, 0};
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(M01)");
++        std::size_t fb = 0, tb = 0;
++        ck(cudaMemGetInfo(&fb, &tb), "cudaMemGetInfo(M01)");
++        m[d] = double(tb - fb) / (1024.0 * 1024.0);
++      }
++      mem_points.push_back({"M01", {m[0], m[1]}});
++    }
++    ck_dev(0, "cudaSetDevice(p2p)");
++    e = cudaDeviceEnablePeerAccess(1, 0);
++    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) ck(e, "cudaDeviceEnablePeerAccess(0->1)");
++    (void)cudaGetLastError();
++    ck_dev(1, "cudaSetDevice(p2p)");
++    e = cudaDeviceEnablePeerAccess(0, 0);
++    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) ck(e, "cudaDeviceEnablePeerAccess(1->0)");
++    (void)cudaGetLastError();
++    // M02: P2P enabled.
++    {
++      double m[2] = {0, 0};
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(M02)");
++        std::size_t fb = 0, tb = 0;
++        ck(cudaMemGetInfo(&fb, &tb), "cudaMemGetInfo(M02)");
++        m[d] = double(tb - fb) / (1024.0 * 1024.0);
++      }
++      mem_points.push_back({"M02", {m[0], m[1]}});
++    }
++    ck_dev(0, "cudaSetDevice(ctor end)");
++  } catch (...) {
++    for (int d = 0; d < k_tp_cards; ++d) {
++      (void)cudaSetDevice(d);
++      auto kill = [](cudaEvent_t& ev) {
++        if (ev) {
++          (void)cudaEventDestroy(ev);
++          ev = nullptr;
++        }
++      };
++      kill(ev_blk_end[d]);
++      for (int k = 0; k < 4; ++k) kill(ev_stage[d][k]);
++      for (int i = 0; i < k_tp_max_chunks; ++i) {
++        kill(ev_op_pk_prod[d][i]);
++        kill(ev_op_pk_cons[d][i]);
++        kill(ev_op_acc_prod[d][i]);
++        kill(ev_op_acc_cons[d][i]);
++        kill(ev_mlp_pk_prod[d][i]);
++        kill(ev_mlp_pk_cons[d][i]);
++        kill(ev_mlp_pt_prod[d][i]);
++        kill(ev_mlp_pt_cons[d][i]);
++      }
++    }
++    if (ev_eval_start) {
++      (void)cudaSetDevice(0);
++      (void)cudaEventDestroy(ev_eval_start);
++      ev_eval_start = nullptr;
++    }
++    if (ev_h_copy_start || ev_h_copy_end) {
++      (void)cudaSetDevice(1);
++      if (ev_h_copy_start) (void)cudaEventDestroy(ev_h_copy_start);
++      if (ev_h_copy_end) (void)cudaEventDestroy(ev_h_copy_end);
++      ev_h_copy_start = ev_h_copy_end = nullptr;
++    }
++    if (st[1]) {
++      (void)cudaSetDevice(1);
++      (void)cudaStreamDestroy(st[1]);
++      st[1] = nullptr;
++    }
++    throw;
++  }
++  watchdog_stop.store(false, std::memory_order_release);
++  watchdog_thread = std::thread([this] {
++    while (!watchdog_stop.load(std::memory_order_acquire)) {
++      const std::int64_t deadline = watchdog_deadline_ns.load(std::memory_order_acquire);
++      if (deadline > 0 && now_ns() >= deadline) {
++        const std::string reason = abort_reason.empty() ? std::string("block watchdog deadline exceeded") : abort_reason;
++        std::fprintf(stderr, "TELA_TP_TIMEOUT: watchdog fired: %s\n", reason.c_str());
++        std::fflush(stderr);
++        std::_Exit(70);
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(20));
++    }
++  });
++}
++
++TpRuntime::~TpRuntime() {
++  watchdog_stop.store(true, std::memory_order_release);
++  if (watchdog_thread.joinable()) watchdog_thread.join();
++  auto kill = [](cudaEvent_t& ev) {
++    if (ev) {
++      (void)cudaEventDestroy(ev);
++      ev = nullptr;
++    }
++  };
++  for (int d = 0; d < k_tp_cards; ++d) {
++    (void)cudaSetDevice(d);
++    kill(ev_blk_end[d]);
++    for (int k = 0; k < 4; ++k) kill(ev_stage[d][k]);
++    for (int i = 0; i < k_tp_max_chunks; ++i) {
++      kill(ev_op_pk_prod[d][i]);
++      kill(ev_op_pk_cons[d][i]);
++      kill(ev_op_acc_prod[d][i]);
++      kill(ev_op_acc_cons[d][i]);
++      kill(ev_mlp_pk_prod[d][i]);
++      kill(ev_mlp_pk_cons[d][i]);
++      kill(ev_mlp_pt_prod[d][i]);
++      kill(ev_mlp_pt_cons[d][i]);
++    }
++  }
++  (void)cudaSetDevice(0);
++  kill(ev_eval_start);
++  (void)cudaSetDevice(1);
++  kill(ev_h_copy_start);
++  kill(ev_h_copy_end);
++  if (owns_st1 && st[1]) {
++    (void)cudaStreamDestroy(st[1]);
++    st[1] = nullptr;
++  }
++  (void)cudaGetLastError();
++  (void)cudaSetDevice(0);
++}
++
++bool tp_enabled() {
++  const char* v = std::getenv("TELA_TP_ENABLE");
++  if (v == nullptr || *v == '\0' || std::strcmp(v, "0") == 0) return false;
++  if (std::strcmp(v, "1") == 0) return true;
++  throw std::runtime_error(std::string("TELA_TP_UNSUPPORTED: TELA_TP_ENABLE=") + v +
++                           " is not supported by TP2 C3 eager backend.");
++}
++
++void tp_mem_point(Model& model, const char* tag) {
++  if (!model.tp || model.tp->aborted) return;
++  TpRuntime& tp = *model.tp;
++  double m[2] = {0, 0};
++  try {
++    sample_mem(tp, m);
++  } catch (...) {
++    return;
++  }
++  tp.mem_points.push_back({tag, {m[0], m[1]}});
++  auto upd = [&](double dst[2]) {
++    for (int d = 0; d < k_tp_cards; ++d) dst[d] = std::max(dst[d], m[d]);
++  };
++  const std::string t(tag);
++  if (t == "M04") upd(tp.mem.load_peak_mib);
++  else if (t == "M05") {
++    for (int d = 0; d < k_tp_cards; ++d) tp.mem.load_steady_mib[d] = m[d];
++  } else if (t == "M08") {
++    upd(tp.mem.prepare_peak_mib);
++    for (int d = 0; d < k_tp_cards; ++d) tp.mem.non_dit_peak_mib[d] = std::max(tp.mem.non_dit_peak_mib[d], m[d]);
++  } else if (t == "M09") {
++    upd(tp.mem.prepare_peak_mib);
++  } else if (t == "M10") {
++    upd(tp.mem.prepare_peak_mib);
++    for (int d = 0; d < k_tp_cards; ++d) tp.mem.prepare_steady_mib[d] = m[d];
++  } else if (t == "M11" || t == "M12" || t == "M13" || t == "M14" || t == "M15") {
++    upd(tp.mem.run_peak_mib);
++  } else {
++    upd(tp.mem.non_dit_peak_mib);
++  }
++}
++
++namespace {
++
++// ---------------------------------------------------------------------------
++// W1: weight layout + streaming shard load with byte-exact readback verify
++// ---------------------------------------------------------------------------
++
++struct BlockLayout {
++  std::size_t qkv_codes[3]{};
++  std::size_t qkv_scale[3]{};
++  std::size_t out_codes = 0, out_scale = 0;
++  std::size_t fc1_codes = 0, fc1_scale = 0;
++  std::size_t fc2_codes = 0, fc2_scale = 0;
++  std::size_t norm1 = 0, norm2 = 0, q_norm = 0, k_norm = 0;
++  std::size_t adaln = 0, adaln_bias = 0;
++  std::size_t total = 0;
++};
++
++BlockLayout make_block_layout() {
++  BlockLayout o;
++  std::size_t off = 0;
++  auto put = [&](std::size_t bytes) {
++    off = round_up_256(off);
++    const std::size_t at = off;
++    off += bytes;
++    return at;
++  };
++  for (int p = 0; p < 3; ++p) {
++    o.qkv_codes[p] = put(std::size_t(k_local_k) * k_hidden);
++    o.qkv_scale[p] = put(std::size_t(k_local_k) * sizeof(float));
++  }
++  o.out_codes = put(std::size_t(k_hidden) * k_local_k);
++  o.out_scale = put(std::size_t(k_hidden) * sizeof(float));
++  o.fc1_codes = put(std::size_t(ffn) * k_hidden);
++  o.fc1_scale = put(std::size_t(ffn) * sizeof(float));
++  o.fc2_codes = put(std::size_t(k_hidden) * k_local_ffn);
++  o.fc2_scale = put(std::size_t(k_hidden) * sizeof(float));
++  o.norm1 = put(std::size_t(k_hidden) * sizeof(__nv_bfloat16));
++  o.norm2 = put(std::size_t(k_hidden) * sizeof(__nv_bfloat16));
++  o.q_norm = put(std::size_t(head_dim) * sizeof(__nv_bfloat16));
++  o.k_norm = put(std::size_t(head_dim) * sizeof(__nv_bfloat16));
++  o.adaln = put(std::size_t(k_adaln_rows) * k_adaln_cols * sizeof(__nv_bfloat16));
++  o.adaln_bias = put(std::size_t(k_adaln_rows) * sizeof(float));
++  o.total = round_up_256(off);
++  return o;
++}
++
++TpBlockWeights bind_block_weights(std::byte* base, const BlockLayout& o) {
++  TpBlockWeights w{};
++  for (int p = 0; p < 3; ++p) {
++    w.qkv[p].codes = base + o.qkv_codes[p];
++    w.qkv[p].scale = reinterpret_cast<float*>(base + o.qkv_scale[p]);
++    w.qkv[p].bias = nullptr;
++    w.qkv[p].rows = k_local_k;
++    w.qkv[p].cols = k_hidden;
++  }
++  w.out.codes = base + o.out_codes;
++  w.out.scale = reinterpret_cast<float*>(base + o.out_scale);
++  w.out.rows = k_hidden;
++  w.out.cols = k_local_k;
++  w.fc1.codes = base + o.fc1_codes;
++  w.fc1.scale = reinterpret_cast<float*>(base + o.fc1_scale);
++  w.fc1.rows = ffn;
++  w.fc1.cols = k_hidden;
++  w.fc2.codes = base + o.fc2_codes;
++  w.fc2.scale = reinterpret_cast<float*>(base + o.fc2_scale);
++  w.fc2.rows = k_hidden;
++  w.fc2.cols = k_local_ffn;
++  w.norm1 = reinterpret_cast<const __nv_bfloat16*>(base + o.norm1);
++  w.norm2 = reinterpret_cast<const __nv_bfloat16*>(base + o.norm2);
++  w.q_norm = reinterpret_cast<const __nv_bfloat16*>(base + o.q_norm);
++  w.k_norm = reinterpret_cast<const __nv_bfloat16*>(base + o.k_norm);
++  w.adaln = reinterpret_cast<const __nv_bfloat16*>(base + o.adaln);
++  w.adaln_bias = reinterpret_cast<const float*>(base + o.adaln_bias);
++  return w;
++}
++
++struct CheckedTensor {
++  const std::byte* data = nullptr;
++  std::size_t bytes = 0;
++};
++
++CheckedTensor expect_tensor(const Safetensors& file, const std::string& name, Dtype dtype, std::size_t numel,
++                            std::size_t elem_size) {
++  if (!file.has(name)) throw std::runtime_error("TELA_TP_LOAD_ERROR: missing checkpoint tensor: " + name);
++  const TensorView& v = file.at(name);
++  if (v.dtype != dtype)
++    throw std::runtime_error("TELA_TP_LOAD_ERROR: tensor " + name + " has dtype " + dtype_name(v.dtype) +
++                             ", expected " + dtype_name(dtype));
++  std::size_t got = 1;
++  for (std::int64_t d : v.shape) {
++    if (d < 0) throw std::runtime_error("TELA_TP_LOAD_ERROR: tensor " + name + " has negative shape dimension");
++    got *= std::size_t(d);
++  }
++  if (got != numel)
++    throw std::runtime_error("TELA_TP_LOAD_ERROR: tensor " + name + " has " + std::to_string(got) +
++                             " elements, expected " + std::to_string(numel));
++  const std::size_t expect_bytes = numel * elem_size;
++  if (v.bytes != expect_bytes || v.data == nullptr)
++    throw std::runtime_error("TELA_TP_LOAD_ERROR: tensor " + name + " byte size " + std::to_string(v.bytes) +
++                             ", expected " + std::to_string(expect_bytes));
++  const os::MappedFile& m = file.shard(v.shard);
++  if (m.data() == nullptr || v.data < m.data() ||
++      std::size_t(v.data - m.data()) + v.bytes > m.size())
++    throw std::runtime_error("TELA_TP_LOAD_ERROR: tensor " + name + " data offset out of mapped bounds");
++  return {v.data, v.bytes};
++}
++
++struct SliceCtx {
++  TpRuntime* tp = nullptr;
++  int dev = 0;
++  cudaStream_t st = nullptr;
++  void* h_stage = nullptr;
++  void* h_verify = nullptr;
++  std::size_t stage_bytes = 0;
++  bool verify = true;
++};
++
++// Copies `bytes` from host_src to dst_dev; optionally reads back and counts mismatched elements.
++std::uint64_t copy_chunk(SliceCtx& sc, void* dst_dev, const void* host_src, std::size_t bytes, std::size_t elem_size) {
++  ck(cudaMemcpyAsync(dst_dev, host_src, bytes, cudaMemcpyHostToDevice, sc.st), "cudaMemcpyAsync H2D", sc.tp);
++  ck(cudaStreamSynchronize(sc.st), "cudaStreamSynchronize H2D", sc.tp);
++  if (!sc.verify) return 0;
++  ck(cudaMemcpyAsync(sc.h_verify, dst_dev, bytes, cudaMemcpyDeviceToHost, sc.st), "cudaMemcpyAsync D2H", sc.tp);
++  ck(cudaStreamSynchronize(sc.st), "cudaStreamSynchronize D2H", sc.tp);
++  const auto* a = static_cast<const std::uint8_t*>(host_src);
++  const auto* b = static_cast<const std::uint8_t*>(sc.h_verify);
++  std::uint64_t mm = 0;
++  if (elem_size <= 1) {
++    for (std::size_t i = 0; i < bytes; ++i)
++      if (a[i] != b[i]) ++mm;
++  } else {
++    for (std::size_t off = 0; off + elem_size <= bytes; off += elem_size)
++      if (std::memcmp(a + off, b + off, elem_size) != 0) ++mm;
++  }
++  return mm;
++}
++
++// Row-strided copy: `rows` rows of `row_bytes`, source stride `src_row_stride`, contiguous destination.
++std::uint64_t copy_rows(SliceCtx& sc, void* dst_dev, const std::uint8_t* src, std::size_t src_row_stride, int rows,
++                        std::size_t row_bytes, std::size_t elem_size, std::uint64_t* checked) {
++  if (row_bytes == 0 || rows <= 0) return 0;
++  std::size_t rows_per = sc.stage_bytes / row_bytes;
++  if (rows_per < 1) rows_per = 1;
++  if (rows_per > std::size_t(rows)) rows_per = std::size_t(rows);
++  std::uint64_t mm = 0;
++  auto* stage = static_cast<std::uint8_t*>(sc.h_stage);
++  for (int r = 0; r < rows; r += int(rows_per)) {
++    const int nr = std::min<int>(int(rows_per), rows - r);
++    for (int i = 0; i < nr; ++i)
++      std::memcpy(stage + std::size_t(i) * row_bytes, src + std::size_t(r + i) * src_row_stride, row_bytes);
++    const std::size_t bytes = std::size_t(nr) * row_bytes;
++    mm += copy_chunk(sc, static_cast<std::uint8_t*>(dst_dev) + std::size_t(r) * row_bytes, stage, bytes, elem_size);
++    if (checked) *checked += bytes / elem_size;
++  }
++  return mm;
++}
++
++std::uint64_t copy_adaln_weight(SliceCtx& sc, void* dst_dev, const float* src, std::uint64_t* checked_values) {
++  const std::size_t total = std::size_t(k_adaln_rows) * k_adaln_cols;
++  std::size_t per = sc.stage_bytes / sizeof(__nv_bfloat16);
++  if (per < 1) per = 1;
++  std::uint64_t mm = 0;
++  auto* stage = static_cast<__nv_bfloat16*>(sc.h_stage);
++  for (std::size_t i = 0; i < total; i += per) {
++    const std::size_t n = std::min(per, total - i);
++    for (std::size_t j = 0; j < n; ++j) stage[j] = __float2bfloat16_rn(src[i + j]);
++    const std::size_t bytes = n * sizeof(__nv_bfloat16);
++    mm += copy_chunk(sc, static_cast<std::uint8_t*>(dst_dev) + i * sizeof(__nv_bfloat16), stage, bytes,
++                     sizeof(__nv_bfloat16));
++    if (checked_values) *checked_values += n;
++  }
++  return mm;
++}
++
++std::uint64_t copy_adaln_bias(SliceCtx& sc, void* dst_dev, const float* src, std::uint64_t* checked_values) {
++  const std::size_t total = std::size_t(k_adaln_rows);
++  std::size_t per = sc.stage_bytes / sizeof(float);
++  if (per < 1) per = 1;
++  std::uint64_t mm = 0;
++  auto* stage = static_cast<float*>(sc.h_stage);
++  for (std::size_t i = 0; i < total; i += per) {
++    const std::size_t n = std::min(per, total - i);
++    for (std::size_t j = 0; j < n; ++j) stage[j] = __bfloat162float(__float2bfloat16_rn(src[i + j]));
++    const std::size_t bytes = n * sizeof(float);
++    mm += copy_chunk(sc, static_cast<std::uint8_t*>(dst_dev) + i * sizeof(float), stage, bytes, sizeof(float));
++    if (checked_values) *checked_values += n;
++  }
++  return mm;
++}
++
++void note_mismatch(TpW1Report& rep, const char* name, int blk, int rank, std::uint64_t mm, std::uint64_t* counter) {
++  *counter += mm;
++  if (mm > 0 && rep.first_mismatch.empty())
++    rep.first_mismatch = std::string(name) + " block=" + std::to_string(blk) + " rank=" + std::to_string(rank) +
++                         " mismatched=" + std::to_string(mm);
++}
++
++// ---------------------------------------------------------------------------
++// scratch allocation
++// ---------------------------------------------------------------------------
++
++void free_scratch(TpRuntime& tp) {
++  tp.h1.free();
++  for (int d = 0; d < k_tp_cards; ++d) {
++    for (TpDevBuf* b : {&tp.out_local[d], &tp.ws_dense[d], &tp.qb[d], &tp.kb[d], &tp.vb[d], &tp.ws_q[d],
++                        &tp.rot[d], &tp.pk_l[d], &tp.pk_g[d], &tp.scale[d], &tp.codes[d], &tp.acc[d],
++                        &tp.y_chunk[d], &tp.act_l[d], &tp.rot_l[d], &tp.pk_ll[d], &tp.pk_peer_l[d], &tp.pk_g_l[d],
++                        &tp.scale_l[d], &tp.codes_l[d], &tp.part_a[d], &tp.part_recv[d], &tp.y_work[d],
++                        &tp.stats[d], &tp.v_next[d], &tp.order[d]})
++      b->free();
++  }
++  for (TpDevBuf* b : {&tp.rope1, &tp.curve1, &tp.ranges1, &tp.row_mod1, &tp.adaln1}) b->free();
++  tp.cap_rows = tp.cap_timesteps = tp.cap_range_count = tp.cap_row_mod_stride = tp.cap_eval_count = 0;
++  tp.cap_chunk = 0;
++}
++
++std::size_t quant_ws_bytes(std::size_t rows, std::size_t cols) { return rows * cols + 65536; }
++
++attn::Shape attn_shape_for_dev(int d) {
++  static attn::Shape cached[2] = {};
++  if (cached[d].warps == 0) {
++    int sms = 0, smem = 0, l2 = 0;
++    ck_dev(d, "cudaSetDevice(attn shape)");
++    ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d), "cudaDeviceGetAttribute(sms)");
++    ck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerMultiprocessor, d),
++       "cudaDeviceGetAttribute(smem)");
++    ck(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, d), "cudaDeviceGetAttribute(l2)");
++    ck_dev(0, "cudaSetDevice(attn shape)");
++    cached[d] = attn::pick_shape(attn::Path::mma_int8, attn::Device{sms, std::size_t(smem), std::size_t(l2)});
++  }
++  return cached[d];
++}
++
++int count_ranges_tp(const Modulation& mod, int rows) {
++  return int(std::count_if(mod.ranges.begin(), mod.ranges.end(),
++                           [&](const norm::Range& r) { return r.begin < rows; }));
++}
++
++void write_bin_file(const std::string& path, const void* data, std::size_t bytes) {
++  std::ofstream f(path, std::ios::out | std::ios::binary | std::ios::trunc);
++  if (!f) throw std::runtime_error("TELA_TP_IO_ERROR: cannot write " + path);
++  f.write(static_cast<const char*>(data), std::streamsize(bytes));
++  if (!f) throw std::runtime_error("TELA_TP_IO_ERROR: write failed for " + path);
++}
++
++void read_bin_file(const std::string& path, void* data, std::size_t bytes) {
++  std::ifstream f(path, std::ios::in | std::ios::binary);
++  if (!f) throw std::runtime_error("TELA_TP_IO_ERROR: cannot read " + path);
++  f.read(static_cast<char*>(data), std::streamsize(bytes));
++  if (!f || f.gcount() != std::streamsize(bytes))
++    throw std::runtime_error("TELA_TP_IO_ERROR: short read for " + path);
++}
++
++}  // namespace
++
++// ---------------------------------------------------------------------------
++// W1 attach + streaming shard load
++// ---------------------------------------------------------------------------
++
++void tp_attach_and_load(Model& model, const std::filesystem::path& checkpoint, const Safetensors& file,
++                        cudaStream_t stream) {
++  (void)checkpoint;
++  if (!tp_enabled()) return;
++  if (!model.weights.adaln_unpruned) {
++    // expected pruned checkpoint layout
++  } else {
++    tp_unsupported("adaln_unpruned", "1");
++  }
++  model.tp = std::make_unique<TpRuntime>();
++  TpRuntime& tp = *model.tp;
++  tp.st[0] = stream;
++  parse_env(tp);
++  try {
++    const BlockLayout layout = make_block_layout();
++    const std::size_t arena_bytes = std::size_t(block_count) * layout.total;
++    for (int d = 0; d < k_tp_cards; ++d) {
++      tp.weights[d].dev = d;
++      tp.weights[d].arena.alloc(d, arena_bytes);
++    }
++    tp_mem_point(model, "M03");
++
++    const std::size_t stage_bytes =
++        std::size_t(std::max(1, env_int("TELA_TP_W1_STAGE_MB", 64))) << 20;
++    void* h_stage = nullptr;
++    void* h_verify = nullptr;
++    auto free_host = [&]() {
++      if (h_stage) {
++        (void)cudaFreeHost(h_stage);
++        h_stage = nullptr;
++      }
++      if (h_verify) {
++        (void)cudaFreeHost(h_verify);
++        h_verify = nullptr;
++      }
++    };
++    struct HostGuard {
++      std::function<void()> fn;
++      ~HostGuard() {
++        if (fn) fn();
++      }
++    } host_guard{[&]() { free_host(); }};
++    ck_dev(0, "cudaSetDevice(w1 host alloc)", &tp);
++    ck(cudaMallocHost(&h_stage, stage_bytes), "cudaMallocHost stage", &tp);
++    ck(cudaMallocHost(&h_verify, stage_bytes), "cudaMallocHost verify", &tp);
++
++    SliceCtx sc;
++    sc.tp = &tp;
++    sc.h_stage = h_stage;
++    sc.h_verify = h_verify;
++    sc.stage_bytes = stage_bytes;
++    sc.verify = tp.w1_verify;
++
++    TpW1Report& rep = tp.w1;
++    rep.ran = true;
++    rep.verify = tp.w1_verify;
++    const std::string root(detail::detect_root(file));
++    const std::string root_pref = root;
++
++    // Slice coverage / non-overlap validation (CPU, independent of GPU slices).
++    {
++      std::vector<int> qkv_rows;
++      for (int p = 0; p < 3; ++p)
++        for (int r = 0; r < k_tp_cards; ++r)
++          for (int i = 0; i < k_local_k; ++i) qkv_rows.push_back(p * k_k_inner + r * k_local_k + i);
++      if (qkv_rows.size() != std::size_t(k_qkv_rows))
++        throw std::runtime_error("TELA_TP_LOAD_ERROR: qkv row slice coverage mismatch");
++      std::sort(qkv_rows.begin(), qkv_rows.end());
++      for (int i = 0; i < k_qkv_rows; ++i)
++        if (qkv_rows[std::size_t(i)] != i)
++          throw std::runtime_error("TELA_TP_LOAD_ERROR: qkv row slice overlap/gap at row " + std::to_string(i));
++      std::vector<int> fc1_rows;
++      for (int r = 0; r < k_tp_cards; ++r)
++        for (int i = 0; i < k_local_ffn; ++i) {
++          fc1_rows.push_back(r * k_local_ffn + i);
++          fc1_rows.push_back(ffn + r * k_local_ffn + i);
++        }
++      if (fc1_rows.size() != std::size_t(2 * ffn))
++        throw std::runtime_error("TELA_TP_LOAD_ERROR: fc1 row slice coverage mismatch");
++      std::sort(fc1_rows.begin(), fc1_rows.end());
++      for (int i = 0; i < 2 * ffn; ++i)
++        if (fc1_rows[std::size_t(i)] != i)
++          throw std::runtime_error("TELA_TP_LOAD_ERROR: fc1 row slice overlap/gap at row " + std::to_string(i));
++      for (int r = 0; r < k_tp_cards; ++r) {
++        if (r * k_local_k < 0 || (r + 1) * k_local_k > k_k_inner)
++          throw std::runtime_error("TELA_TP_LOAD_ERROR: out_proj col slice out of bounds");
++        if (r * k_local_ffn < 0 || (r + 1) * k_local_ffn > ffn)
++          throw std::runtime_error("TELA_TP_LOAD_ERROR: fc2 col slice out of bounds");
++      }
++    }
++
++    for (int blk = 0; blk < block_count; ++blk) {
++      const std::string pre = root_pref + "blocks." + std::to_string(blk) + ".";
++      const CheckedTensor qkv_w = expect_tensor(file, pre + "attn.qkv_proj.weight", Dtype::i8,
++                                                std::size_t(k_qkv_rows) * k_hidden, 1);
++      const CheckedTensor qkv_s = expect_tensor(file, pre + "attn.qkv_proj.weight_scale", Dtype::f32,
++                                                std::size_t(k_qkv_rows), 4);
++      const CheckedTensor out_w = expect_tensor(file, pre + "attn.out_proj.weight", Dtype::i8,
++                                                std::size_t(k_hidden) * k_k_inner, 1);
++      const CheckedTensor out_s = expect_tensor(file, pre + "attn.out_proj.weight_scale", Dtype::f32,
++                                                std::size_t(k_hidden), 4);
++      const CheckedTensor fc1_w = expect_tensor(file, pre + "mlp.fc1.weight", Dtype::i8,
++                                                std::size_t(2 * ffn) * k_hidden, 1);
++      const CheckedTensor fc1_s = expect_tensor(file, pre + "mlp.fc1.weight_scale", Dtype::f32,
++                                                std::size_t(2 * ffn), 4);
++      const CheckedTensor fc2_w = expect_tensor(file, pre + "mlp.fc2.weight", Dtype::i8,
++                                                std::size_t(k_hidden) * ffn, 1);
++      const CheckedTensor fc2_s = expect_tensor(file, pre + "mlp.fc2.weight_scale", Dtype::f32,
++                                                std::size_t(k_hidden), 4);
++      const CheckedTensor norm1 = expect_tensor(file, pre + "norm1.weight", Dtype::bf16, std::size_t(k_hidden), 2);
++      const CheckedTensor norm2 = expect_tensor(file, pre + "norm2.weight", Dtype::bf16, std::size_t(k_hidden), 2);
++      const CheckedTensor q_norm = expect_tensor(file, pre + "attn.q_norm.weight", Dtype::bf16,
++                                                 std::size_t(head_dim), 2);
++      const CheckedTensor k_norm = expect_tensor(file, pre + "attn.k_norm.weight", Dtype::bf16,
++                                                 std::size_t(head_dim), 2);
++      const CheckedTensor adaln_w = expect_tensor(file, pre + "adaln_proj.linear.weight", Dtype::f32,
++                                                  std::size_t(k_adaln_rows) * k_adaln_cols, 4);
++      const CheckedTensor adaln_b = expect_tensor(file, pre + "adaln_proj.linear.bias", Dtype::f32,
++                                                  std::size_t(k_adaln_rows), 4);
++      const auto* qkv_wp = reinterpret_cast<const std::uint8_t*>(qkv_w.data);
++      const auto* qkv_sp = reinterpret_cast<const float*>(qkv_s.data);
++      const auto* out_wp = reinterpret_cast<const std::uint8_t*>(out_w.data);
++      const auto* out_sp = reinterpret_cast<const float*>(out_s.data);
++      const auto* fc1_wp = reinterpret_cast<const std::uint8_t*>(fc1_w.data);
++      const auto* fc1_sp = reinterpret_cast<const float*>(fc1_s.data);
++      const auto* fc2_wp = reinterpret_cast<const std::uint8_t*>(fc2_w.data);
++      const auto* fc2_sp = reinterpret_cast<const float*>(fc2_s.data);
++      const auto* adaln_wp = reinterpret_cast<const float*>(adaln_w.data);
++      const auto* adaln_bp = reinterpret_cast<const float*>(adaln_b.data);
++
++      for (int rank = 0; rank < k_tp_cards; ++rank) {
++        std::byte* base = tp.weights[rank].arena.as<std::byte>() + std::size_t(blk) * layout.total;
++        TpBlockWeights& bw = tp.weights[rank].blocks[blk];
++        bw = bind_block_weights(base, layout);
++        sc.dev = rank;
++        sc.st = tp.st[rank];
++        ck_dev(rank, "cudaSetDevice(w1 copy)", &tp);
++
++        for (int p = 0; p < 3; ++p) {
++          const int row0 = p * k_k_inner + rank * k_local_k;
++          std::uint64_t checked = 0;
++          std::uint64_t mm = copy_rows(sc, bw.qkv[p].codes, qkv_wp + std::size_t(row0) * k_hidden, k_hidden,
++                                       k_local_k, k_hidden, 1, &checked);
++          rep.code_bytes_checked += checked;
++          note_mismatch(rep, "qkv_proj.weight", blk, rank, mm, &rep.code_mismatch_bytes);
++          checked = 0;
++          mm = copy_rows(sc, bw.qkv[p].scale, reinterpret_cast<const std::uint8_t*>(qkv_sp + row0),
++                         sizeof(float), k_local_k, sizeof(float), sizeof(float), &checked);
++          rep.scale_values_checked += checked;
++          note_mismatch(rep, "qkv_proj.weight_scale", blk, rank, mm, &rep.scale_mismatch_values);
++        }
++        {
++          std::uint64_t checked = 0;
++          std::uint64_t mm = copy_rows(sc, bw.out.codes, out_wp + std::size_t(rank) * k_local_k, k_k_inner,
++                                       k_hidden, k_local_k, 1, &checked);
++          rep.code_bytes_checked += checked;
++          note_mismatch(rep, "out_proj.weight", blk, rank, mm, &rep.code_mismatch_bytes);
++          checked = 0;
++          mm = copy_rows(sc, bw.out.scale, reinterpret_cast<const std::uint8_t*>(out_sp), sizeof(float),
++                         k_hidden, sizeof(float), sizeof(float), &checked);
++          rep.scale_values_checked += checked;
++          note_mismatch(rep, "out_proj.weight_scale", blk, rank, mm, &rep.scale_mismatch_values);
++        }
++        {
++          const std::size_t gate_off = std::size_t(rank) * k_local_ffn * k_hidden;
++          const std::size_t up_off = std::size_t(ffn + rank * k_local_ffn) * k_hidden;
++          std::uint64_t checked = 0;
++          std::uint64_t mm = copy_rows(sc, bw.fc1.codes, fc1_wp + gate_off, k_hidden, k_local_ffn, k_hidden, 1,
++                                       &checked);
++          mm += copy_rows(sc, static_cast<std::uint8_t*>(bw.fc1.codes) + std::size_t(k_local_ffn) * k_hidden,
++                          fc1_wp + up_off, k_hidden, k_local_ffn, k_hidden, 1, &checked);
++          rep.code_bytes_checked += checked;
++          note_mismatch(rep, "fc1.weight", blk, rank, mm, &rep.code_mismatch_bytes);
++          checked = 0;
++          mm = copy_rows(sc, bw.fc1.scale,
++                         reinterpret_cast<const std::uint8_t*>(fc1_sp + std::size_t(rank) * k_local_ffn),
++                         sizeof(float), k_local_ffn, sizeof(float), sizeof(float), &checked);
++          mm += copy_rows(sc, static_cast<std::uint8_t*>(static_cast<void*>(bw.fc1.scale)) +
++                                  std::size_t(k_local_ffn) * sizeof(float),
++                          reinterpret_cast<const std::uint8_t*>(fc1_sp + ffn + std::size_t(rank) * k_local_ffn),
++                          sizeof(float), k_local_ffn, sizeof(float), sizeof(float), &checked);
++          rep.scale_values_checked += checked;
++          note_mismatch(rep, "fc1.weight_scale", blk, rank, mm, &rep.scale_mismatch_values);
++        }
++        {
++          std::uint64_t checked = 0;
++          std::uint64_t mm = copy_rows(sc, bw.fc2.codes, fc2_wp + std::size_t(rank) * k_local_ffn, ffn,
++                                       k_hidden, k_local_ffn, 1, &checked);
++          rep.code_bytes_checked += checked;
++          note_mismatch(rep, "fc2.weight", blk, rank, mm, &rep.code_mismatch_bytes);
++          checked = 0;
++          mm = copy_rows(sc, bw.fc2.scale, reinterpret_cast<const std::uint8_t*>(fc2_sp), sizeof(float),
++                         k_hidden, sizeof(float), sizeof(float), &checked);
++          rep.scale_values_checked += checked;
++          note_mismatch(rep, "fc2.weight_scale", blk, rank, mm, &rep.scale_mismatch_values);
++        }
++        {
++          auto copy_norm = [&](const CheckedTensor& t, void* dst, std::size_t bytes, const char* name) {
++            std::uint64_t checked = 0;
++            const std::uint64_t mm = copy_rows(sc, dst, reinterpret_cast<const std::uint8_t*>(t.data), bytes, 1,
++                                               bytes, 1, &checked);
++            rep.norm_bytes_checked += checked;
++            note_mismatch(rep, name, blk, rank, mm, &rep.norm_mismatch_bytes);
++          };
++          copy_norm(norm1, const_cast<__nv_bfloat16*>(bw.norm1), std::size_t(k_hidden) * 2, "norm1.weight");
++          copy_norm(norm2, const_cast<__nv_bfloat16*>(bw.norm2), std::size_t(k_hidden) * 2, "norm2.weight");
++          copy_norm(q_norm, const_cast<__nv_bfloat16*>(bw.q_norm), std::size_t(head_dim) * 2, "q_norm.weight");
++          copy_norm(k_norm, const_cast<__nv_bfloat16*>(bw.k_norm), std::size_t(head_dim) * 2, "k_norm.weight");
++        }
++        {
++          std::uint64_t checked = 0;
++          std::uint64_t mm = copy_adaln_weight(sc, const_cast<__nv_bfloat16*>(bw.adaln), adaln_wp, &checked);
++          rep.adaln_values_checked += checked;
++          note_mismatch(rep, "adaln_proj.linear.weight", blk, rank, mm, &rep.adaln_mismatch_values);
++          checked = 0;
++          mm = copy_adaln_bias(sc, const_cast<float*>(bw.adaln_bias), adaln_bp, &checked);
++          rep.adaln_values_checked += checked;
++          note_mismatch(rep, "adaln_proj.linear.bias", blk, rank, mm, &rep.adaln_mismatch_values);
++        }
++      }
++      ck_dev(0, "cudaSetDevice(w1 next)", &tp);
++      rep.blocks_checked++;
++      // 14 checkpoint tensor names per block per rank:
++      // qkv_proj.weight/_scale, out_proj.weight/_scale, fc1.weight/_scale,
++      // fc2.weight/_scale, norm1/norm2/q_norm/k_norm, adaln weight/bias.
++      rep.tensors_checked += 14;
++      if ((blk % 5) == 0 || blk == block_count - 1) tp_mem_point(model, "M04");
++    }
++
++    rep.rank0_weight_bytes = arena_bytes;
++    rep.rank1_weight_bytes = arena_bytes;
++    rep.rank0_nonblock_bytes = model.weights.non_block_bytes;
++    rep.full_weight_replicas = 0;
++    rep.requantized_tensors = 0;
++    rep.ok = rep.blocks_checked == std::uint64_t(block_count) && rep.tensors_checked == std::uint64_t(block_count * 14) &&
++             rep.code_mismatch_bytes == 0 && rep.scale_mismatch_values == 0 && rep.norm_mismatch_bytes == 0 &&
++             rep.adaln_mismatch_values == 0;
++    tp_mem_point(model, "M05");
++    tp_mem_point(model, "M06");
++    free_host();
++    ck_dev(0, "cudaSetDevice(w1 end)", &tp);
++    ck(cudaGetLastError(), "cudaGetLastError(w1 end)", &tp);
++    tp_mem_point(model, "M07");
++    dump_w1_json(tp);
++    if (!rep.ok) {
++      throw std::runtime_error("TELA_TP_W1_VERIFY_FAILED: " + rep.first_mismatch);
++    }
++    tp.loaded = true;
++    ck_dev(0, "cudaSetDevice(w1 done)", &tp);
++  } catch (...) {
++    dump_w1_json(tp);
++    model.tp.reset();
++    throw;
++  }
++}
++
++// ---------------------------------------------------------------------------
++// request validation
++// ---------------------------------------------------------------------------
++
++void tp_validate_request(const Model& model, const Request& request, const plan::Settings& attention) {
++  if (!model.tp) return;
++  if (model.mgpu_device2 >= 0) tp_unsupported("device2", std::to_string(model.mgpu_device2));
++  if (model.ref_lora || env_flag("TELA_TP_TEST_REF_ACTIVE", false)) tp_unsupported("ref_active", "1");
++  if (model.controlnet) tp_unsupported("controlnet", "1");
++  if (model.hessian_capture) tp_unsupported("hessian_capture", "1");
++  if (model.graph_cache) tp_unsupported("cuda_graph", "1");
++  if (model.branch_heap.used() > 0 || env_flag("TELA_TP_TEST_LORA", false)) tp_unsupported("lora", "1");
++  if (model.profile.precision.weights != linear::Format::int8)
++    tp_unsupported("precision.weights", std::to_string(int(model.profile.precision.weights)));
++  if (model.profile.precision.linear != linear::Path::base)
++    tp_unsupported("precision.linear", std::to_string(int(model.profile.precision.linear)));
++  if (model.profile.precision.dense != attn::Path::mma_int8)
++    tp_unsupported("precision.dense", std::to_string(int(model.profile.precision.dense)));
++  if (request.has_cfg()) tp_unsupported("cfg", std::to_string(request.cfg_scale));
++  if (!request.guidance.is_default() || request.guidance.has_slg()) tp_unsupported("guidance", "non_default");
++  if (!request.dwd_adapter.empty()) tp_unsupported("dwd_adapter", "1");
++  if (request.stop_after_step > 0) tp_unsupported("stop_after_step", std::to_string(request.stop_after_step));
++  if (request.spectral.active()) tp_unsupported("spectral", "1");
++  if (request.layout_no_kf.rows > 0) tp_unsupported("keyframe_until", "1");
++  if (!request.extra_layouts.empty())
++    tp_unsupported("extra_layouts", std::to_string(request.extra_layouts.size()));
++  if (request.diff_diffusion) tp_unsupported("diff_diffusion", "1");
++  if (!request.control_latent.empty()) tp_unsupported("controlnet", "1");
++  if (attention.variant != plan::Variant::dense) tp_unsupported("attention.variant", "spark");
++  if (attention.step_cache != plan::StepCache::off)
++    tp_unsupported("step_cache", std::to_string(int(attention.step_cache)));
++  if (attention.reuse_blocks != 0 || attention.reuse_anchor != 0 || attention.reuse_adaptive)
++    tp_unsupported("reuse_kv", std::to_string(attention.reuse_blocks));
++  if (attention.ref_cache != plan::RefCache::off)
++    tp_unsupported("ref_cache", std::to_string(int(attention.ref_cache)));
++  if (attention.cuda_graph == plan::CudaGraph::on || env_flag("TELA_TP_TEST_CUDA_GRAPH", false))
++    tp_unsupported("cuda_graph", "on");
++  if (!attention.swiglu_quant) tp_unsupported("attention.swiglu_quant", "0");
++  if (attention.qkv_chunk >= 0 && attention.qkv_chunk != k_tp_qkv_chunk)
++    tp_unsupported("attention.qkv_chunk", std::to_string(attention.qkv_chunk));
++  if (request.layout.rows <= 0) tp_unsupported("layout.rows", std::to_string(request.layout.rows));
++  if (request.video_h % 2 || request.video_w % 2) tp_unsupported("video_hw", "odd");
++  if (!model.tp->loaded) tp_unsupported("tp_loaded", "0");
++}
++
++// ---------------------------------------------------------------------------
++// prepare: allocate TP scratch for the request
++// ---------------------------------------------------------------------------
++
++void tp_prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
++  (void)attention;
++  if (!model.tp) return;
++  TpRuntime& tp = *model.tp;
++  parse_env(tp);
++  if (!tp.loaded) throw std::runtime_error("TELA_TP_RUNTIME_ERROR: tp_prepare called before weights loaded");
++  if (tp.aborted) throw std::runtime_error("TELA_TP_RUNTIME_ERROR: runtime aborted: " + tp.abort_reason);
++  tp.st[0] = stream;
++  Buffers& b = model.buffers;
++  const int rows = request.layout.rows;
++  if (rows <= 0) throw std::runtime_error("TELA_TP_RUNTIME_ERROR: rows must be positive");
++  const int timesteps = b.timesteps;
++  const int range_count = b.range_count;
++  const int row_mod_stride = b.row_mod ? b.row_mod_stride : 0;
++  const bool use_row_mod = b.row_mod != nullptr;
++  int chunk = std::min(k_tp_qkv_chunk, rows);
++  const int min_chunk = (rows + k_tp_max_chunks - 1) / k_tp_max_chunks;
++  if (chunk < min_chunk) chunk = min_chunk;
++  if (chunk > k_tp_qkv_chunk) tp_unsupported("rows", std::to_string(rows));
++  const int eval_count = std::max(1, int(request.sigmas.size()) - 1);
++
++  // Drop stale run-phase memory points (M08..M16); keep load-phase M00..M07.
++  auto& pts = tp.mem_points;
++  pts.erase(std::remove_if(pts.begin(), pts.end(),
++                           [](const auto& p) { return p.first.size() >= 3 && p.first[0] == 'M' && p.first[1] == '1'; }),
++            pts.end());
++  pts.erase(std::remove_if(pts.begin(), pts.end(),
++                           [](const auto& p) { return p.first == "M08" || p.first == "M09" || p.first == "M10"; }),
++            pts.end());
++  tp.perf = {};
++  tp.perf_dumped = false;
++  tp.stats_valid.fill(false);
++  tp.last_layout = &request.layout;
++  tp.cur_rows = rows;
++  tp.cur_timesteps = timesteps;
++  tp.cur_range_count = range_count;
++  tp.cur_row_mod_stride = row_mod_stride;
++  tp.cur_eval_count = eval_count;
++  tp.cur_chunk = chunk;
++
++  // Attention workspace (M09) then reduction/MLP scratch (M10).
++  free_scratch(tp);
++  const std::size_t n = std::size_t(rows);
++  const std::size_t c = std::size_t(chunk);
++  for (int d = 0; d < k_tp_cards; ++d) {
++    tp.out_local[d].alloc(d, n * k_local_k * sizeof(__nv_bfloat16));
++    tp.ws_dense[d].alloc(d, attn::chunked::dense_workspace_bytes(attn::Path::mma_int8, rows, k_tp_local_heads, true));
++    tp.qb[d].alloc(d, c * k_local_k * sizeof(__nv_bfloat16));
++    tp.kb[d].alloc(d, c * k_local_k * sizeof(__nv_bfloat16));
++    tp.vb[d].alloc(d, c * k_local_k * sizeof(__nv_bfloat16));
++    tp.ws_q[d].alloc(d, quant_ws_bytes(c, k_hidden));
++  }
++  tp_mem_point(model, "M09");
++  for (int d = 0; d < k_tp_cards; ++d) {
++    tp.rot[d].alloc(d, c * k_local_k * sizeof(float));
++    tp.pk_l[d].alloc(d, c * sizeof(float));
++    tp.pk_g[d].alloc(d, c * sizeof(float));
++    tp.scale[d].alloc(d, c * sizeof(float));
++    tp.codes[d].alloc(d, c * k_local_k);
++    tp.acc[d].alloc(d, c * k_hidden * sizeof(std::int32_t));
++    tp.y_chunk[d].alloc(d, c * k_hidden * sizeof(__nv_bfloat16));
++    tp.act_l[d].alloc(d, c * k_local_ffn * sizeof(__nv_bfloat16));
++    tp.rot_l[d].alloc(d, c * k_local_ffn * sizeof(float));
++    tp.pk_ll[d].alloc(d, c * sizeof(float));
++    tp.pk_peer_l[d].alloc(d, c * sizeof(float));
++    tp.pk_g_l[d].alloc(d, c * sizeof(float));
++    tp.scale_l[d].alloc(d, c * sizeof(float));
++    tp.codes_l[d].alloc(d, c * k_local_ffn);
++    tp.part_a[d].alloc(d, c * k_hidden * sizeof(std::int32_t));
++    tp.part_recv[d].alloc(d, c * k_hidden * sizeof(std::int32_t));
++    tp.y_work[d].alloc(d, n * k_hidden * sizeof(__nv_bfloat16));
++    tp.stats[d].alloc(d, std::size_t(block_count) * k_stats_slot_floats * sizeof(float));
++    tp.v_next[d].alloc(d, std::size_t(k_tp_local_heads) * head_dim * sizeof(float));
++    tp.order[d].alloc(d, 2 * std::size_t(k_tp_local_heads) * n * sizeof(std::int32_t));
++  }
++  tp.h1.alloc(1, n * k_hidden * sizeof(__nv_bfloat16));
++  tp.rope1.alloc(1, n * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16));
++  tp.curve1.alloc(1, std::size_t(timesteps) * curve_dim * sizeof(float));
++  tp.ranges1.alloc(1, std::size_t(std::max(range_count, 1)) * sizeof(norm::Range));
++  if (use_row_mod) tp.row_mod1.alloc(1, std::size_t(row_mod_stride) * sizeof(std::int32_t));
++  tp.adaln1.alloc(1, std::size_t(timesteps) * k_adaln_rows * sizeof(float));
++
++  const std::vector<std::int32_t> ord = plan::dense::order(request.layout.plan, k_tp_local_heads);
++  if (ord.size() != 2 * std::size_t(k_tp_local_heads) * n)
++    throw std::runtime_error("TELA_TP_RUNTIME_ERROR: dense order table size mismatch");
++  for (int d = 0; d < k_tp_cards; ++d) {
++    ck_dev(d, "cudaSetDevice(order upload)");
++    ck(cudaMemcpyAsync(tp.order[d].ptr, ord.data(), ord.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
++                       tp.st[d]),
++       "cudaMemcpyAsync order", &tp);
++  }
++  ck_dev(0, "cudaSetDevice(order sync)");
++  ck(cudaStreamSynchronize(tp.st[0]), "cudaStreamSynchronize order st0", &tp);
++  ck_dev(1, "cudaSetDevice(order sync)");
++  ck(cudaStreamSynchronize(tp.st[1]), "cudaStreamSynchronize order st1", &tp);
++  ck_dev(0, "cudaSetDevice(prepare end)");
++  tp.cap_rows = rows;
++  tp.cap_chunk = chunk;
++  tp.cap_timesteps = timesteps;
++  tp.cap_range_count = range_count;
++  tp.cap_row_mod_stride = row_mod_stride;
++  tp.cap_eval_count = eval_count;
++  tp_mem_point(model, "M10");
++}
++
++// ---------------------------------------------------------------------------
++// 50-layer eager TP block loop
++// ---------------------------------------------------------------------------
++
++void tp_run_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count, float sigma,
++                   const Modulation& mod, const plan::Settings& attention, cudaStream_t stream) {
++  (void)request;
++  (void)sigma;
++  if (!model.tp) return;
++  TpRuntime& tp = *model.tp;
++  if (tp.aborted) throw std::runtime_error("TELA_TP_RUNTIME_ERROR: runtime aborted: " + tp.abort_reason);
++  if (!tp.loaded) throw std::runtime_error("TELA_TP_RUNTIME_ERROR: tp_run_blocks before load");
++  Buffers& b = model.buffers;
++  const layout::Layout& lay = *view.layout;
++  const int n = lay.rows;
++  if (n != tp.cur_rows) {
++    throw std::runtime_error("TELA_TP_RUNTIME_ERROR: layout rows " + std::to_string(n) + " != prepared rows " +
++                             std::to_string(tp.cur_rows));
++  }
++  if (b.use_step_staging) tp_unsupported("use_step_staging", "1");
++  tp.st[0] = stream;
++  cudaStream_t s0 = tp.st[0];
++  cudaStream_t s1 = tp.st[1];
++  const int chunk = tp.cur_chunk;
++  const int n_chunks = (n + chunk - 1) / chunk;
++  if (n_chunks <= 0 || n_chunks > k_tp_max_chunks)
++    throw std::runtime_error("TELA_TP_RUNTIME_ERROR: invalid chunk count " + std::to_string(n_chunks));
++  if (eval_idx == 0) {
++    tp.stats_valid.fill(false);
++    tp.perf = {};
++  }
++  tp.cur_eval_count = std::max(tp.cur_eval_count, eval_count);
++
++  const float* curve0 = b.curve + std::size_t(eval_idx) * b.timesteps * curve_dim;
++  const norm::Range* ranges0 = (b.ranges != nullptr && b.range_count > 0)
++                                   ? (b.ranges + std::size_t(eval_idx) * b.range_count)
++                                   : nullptr;
++  const std::int32_t* row_mod0 =
++      b.row_mod ? (b.row_mod + std::size_t(eval_idx) * b.row_mod_stride) : nullptr;
++  const int num_timesteps = int(mod.timesteps.size());
++  const int count = count_ranges_tp(mod, n);
++  const float* curve1 = tp.curve1.as<float>();
++  const norm::Range* ranges1 = ranges0 != nullptr ? tp.ranges1.as<norm::Range>() : nullptr;
++  const std::int32_t* row_mod1 = tp.row_mod1.ptr ? tp.row_mod1.as<std::int32_t>() : nullptr;
++  const float* adaln0 = b.adaln;
++  float* adaln1 = tp.adaln1.as<float>();
++  __nv_bfloat16* h0 = b.h;
++  __nv_bfloat16* h1 = tp.h1.as<__nv_bfloat16>();
++
++  const double t_eval0 = now_ms();
++  double cur_blocks_ms = 0;
++  tp.cur_hcopy_ms = 0;
++  tp.cur_barrier_ms = 0;
++  for (int d = 0; d < k_tp_cards; ++d)
++    for (int k = 0; k < 3; ++k) tp.cur_stage_ms[d][k] = 0;
++  for (int blk = 0; blk < block_count; ++blk) tp.cur_block_wall_ms[blk] = 0;
++
++  // Optional raw bf16 h injection for isolated single-block regression.
++  if (!tp.init_h_path.empty() && eval_idx == 0) {
++    std::vector<__nv_bfloat16> host(std::size_t(n) * k_hidden);
++    read_bin_file(tp.init_h_path, host.data(), host.size() * sizeof(__nv_bfloat16));
++    ck_dev(0, "cudaSetDevice(init h)", &tp);
++    ck(cudaMemcpyAsync(h0, host.data(), host.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s0),
++       "cudaMemcpyAsync init h", &tp);
++    ck(cudaStreamSynchronize(s0), "cudaStreamSynchronize init h", &tp);
++  }
++
++  // Event ordering barrier: rank1 waits for rank0's prior stream work (embed/upload).
++  ck_dev(0, "cudaSetDevice(eval start)", &tp);
++  ck(cudaEventRecord(tp.ev_eval_start, s0), "cudaEventRecord ev_eval_start", &tp);
++  ck_dev(1, "cudaSetDevice(eval start)", &tp);
++  ck(cudaStreamWaitEvent(s1, tp.ev_eval_start, 0), "cudaStreamWaitEvent ev_eval_start", &tp);
++  const bool timing = tp.mode >= 1;
++  if (timing) ck(cudaEventRecord(tp.ev_h_copy_start, s1), "cudaEventRecord ev_h_copy_start", &tp);
++
++  wd_arm(tp, tp.block_timeout_ms);
++  // Copy tables + residual stream to rank1.
++  ck(cudaMemcpyPeerAsync(tp.rope1.ptr, 1, b.rope, 0, std::size_t(n) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16),
++                         s1),
++     "cudaMemcpyPeerAsync rope", &tp);
++  ck(cudaMemcpyPeerAsync(tp.curve1.ptr, 1, curve0, 0, std::size_t(b.timesteps) * curve_dim * sizeof(float), s1),
++     "cudaMemcpyPeerAsync curve", &tp);
++  if (ranges0 && tp.ranges1.ptr)
++    ck(cudaMemcpyPeerAsync(tp.ranges1.ptr, 1, ranges0, 0,
++                           std::size_t(std::max(b.range_count, 1)) * sizeof(norm::Range), s1),
++       "cudaMemcpyPeerAsync ranges", &tp);
++  if (row_mod0 && row_mod1)
++    ck(cudaMemcpyPeerAsync(tp.row_mod1.ptr, 1, row_mod0, 0,
++                           std::size_t(b.row_mod_stride) * sizeof(std::int32_t), s1),
++       "cudaMemcpyPeerAsync row_mod", &tp);
++  ck(cudaMemcpyPeerAsync(h1, 1, h0, 0, std::size_t(n) * k_hidden * sizeof(__nv_bfloat16), s1),
++     "cudaMemcpyPeerAsync h", &tp);
++  if (timing) ck(cudaEventRecord(tp.ev_h_copy_end, s1), "cudaEventRecord ev_h_copy_end", &tp);
++  ck_dev(0, "cudaSetDevice(h copy end)", &tp);
++  wd_disarm(tp);
++
++  if (eval_idx == 0) tp_mem_point(model, "M11");
++
++  const int only = tp.only_block;
++  const int blk_begin = only >= 0 ? only : 0;
++  const int blk_end = only >= 0 ? only + 1 : block_count;
++  for (int block = blk_begin; block < blk_end; ++block) {
++    const double tb0 = now_ms();
++    wd_arm(tp, tp.block_timeout_ms);
++    const plan::Position at{.step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count,
++                            .layout = &view.layout->plan};
++    const attn::Rows rows = plan::begin_block(attention, at, model.plan, b.plan_state, h0, s0);
++    if (rows.active_rows != n)
++      throw std::runtime_error("TELA_TP_RUNTIME_ERROR: plan::begin_block active_rows changed in TP mode");
++
++    // Per-block adaln projection on both ranks.
++    ck_dev(0, "cudaSetDevice(adaln0)", &tp);
++    norm::project_adaln(curve0, num_timesteps, tp.weights[0].blocks[block].adaln,
++                        tp.weights[0].blocks[block].adaln_bias, k_adaln_rows, b.adaln, s0);
++    ck(cudaGetLastError(), "project_adaln rank0", &tp);
++    ck_dev(1, "cudaSetDevice(adaln1)", &tp);
++    norm::project_adaln(curve1, num_timesteps, tp.weights[1].blocks[block].adaln,
++                        tp.weights[1].blocks[block].adaln_bias, k_adaln_rows, adaln1, s1);
++    ck(cudaGetLastError(), "project_adaln rank1", &tp);
++
++    // Attention (local 28 heads per rank, chunked QKV + dense mma_int8).
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(attn)", &tp);
++      cudaStream_t s = d == 0 ? s0 : s1;
++      const TpBlockWeights& wb = tp.weights[d].blocks[block];
++      __nv_bfloat16* h_d = d == 0 ? h0 : h1;
++      const float* table_d = d == 0 ? adaln0 : adaln1;
++      const norm::Range* rg = d == 0 ? ranges0 : ranges1;
++      const std::int32_t* rm = d == 0 ? row_mod0 : row_mod1;
++      const __nv_bfloat16* rope_d = d == 0 ? b.rope : tp.rope1.as<__nv_bfloat16>();
++      if (timing) ck(cudaEventRecord(tp.ev_stage[d][0], s), "cudaEventRecord stage0", &tp);
++      const std::size_t stat_off = std::size_t(block) * k_stats_slot_floats;
++      float* k_mean = tp.stats[d].as<float>() + stat_off;
++      float* v_peak = k_mean + k_tp_local_heads * head_dim;
++      attn::chunked::DenseCtx dctx = attn::chunked::dense_begin(
++          attn::Path::mma_int8, n, n, k_tp_local_heads, tp.stats_valid[std::size_t(block)], tp.ws_dense[d].ptr,
++          tp.order[d].as<std::int32_t>(), tp.order[d].as<std::int32_t>() + std::size_t(k_tp_local_heads) * n,
++          wb.q_norm, wb.k_norm, rope_d, eps, tp.out_local[d].as<__nv_bfloat16>(), k_mean, v_peak,
++          tp.v_next[d].as<float>(), s, true, heads, d * k_tp_local_heads);
++      const linear::Norm norm1{wb.norm1, eps, table_d, table_d + k_hidden, 6 * k_hidden, rg, count,
++                               std::nullopt, rm};
++      __nv_bfloat16* qb = tp.qb[d].as<__nv_bfloat16>();
++      __nv_bfloat16* kb = tp.kb[d].as<__nv_bfloat16>();
++      __nv_bfloat16* vb = tp.vb[d].as<__nv_bfloat16>();
++      for (int r0 = 0; r0 < n; r0 += chunk) {
++        const int len = std::min(chunk, n - r0);
++        linear::Coded cq = linear::quantize_norm(linear::Format::int8, linear::Path::base, norm1, h_d, r0, len,
++                                                 k_hidden, tp.ws_q[d].ptr, s, nullptr, nullptr);
++        const linear::Coded cv{cq.codes, cq.scale, len, k_hidden};
++        linear::multiply(linear::Format::int8, linear::Path::base, cv, wb.qkv[0], qb, s);
++        linear::multiply(linear::Format::int8, linear::Path::base, cv, wb.qkv[1], kb, s);
++        linear::multiply(linear::Format::int8, linear::Path::base, cv, wb.qkv[2], vb, s);
++        const attn::chunked::QkvChunkView qkv = attn::chunked::QkvChunkView::planar(qb, kb, vb, k_tp_local_heads);
++        attn::chunked::dense_consume_chunk(dctx, qkv, r0, len, s);
++      }
++      ck(cudaGetLastError(), "tp attention kernels", &tp);
++      attn::chunked::dense_finish_and_run(dctx, attn_shape_for_dev(d), tp.out_local[d].as<__nv_bfloat16>(), s,
++                                          k_tp_local_heads);
++      ck(cudaGetLastError(), "tp attention finish", &tp);
++      if (timing) ck(cudaEventRecord(tp.ev_stage[d][1], s), "cudaEventRecord stage1", &tp);
++    }
++
++    // out_proj: P3 DIRECT (rot + peak exchange via P2P read, int32 partial sum via P2P read).
++    for (int ci = 0; ci < n_chunks; ++ci) {
++      const int r0 = ci * chunk;
++      const int nc = std::min(chunk, n - r0);
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(op l1)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        if (ci > 0) {
++          ck(cudaStreamWaitEvent(s, tp.ev_op_pk_cons[peer][ci - 1], 0), "wait op pk cons", &tp);
++          ck(cudaStreamWaitEvent(s, tp.ev_op_acc_cons[peer][ci - 1], 0), "wait op acc cons", &tp);
++        }
++        tp_reduce::rot_peak_bf16(tp.out_local[d].as<__nv_bfloat16>() + std::size_t(r0) * k_local_k, nc, k_local_k,
++                                 tp.rot[d].as<float>(), tp.pk_l[d].as<float>(), s);
++        ck(cudaEventRecord(tp.ev_op_pk_prod[d][ci], s), "record op pk prod", &tp);
++      }
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(op l2)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        ck(cudaStreamWaitEvent(s, tp.ev_op_pk_prod[peer][ci], 0), "wait op pk prod", &tp);
++        tp_reduce::max_peaks(tp.pk_l[d].as<float>(), tp.pk_l[peer].as<float>(), tp.pk_g[d].as<float>(), nc, s);
++        ck(cudaEventRecord(tp.ev_op_pk_cons[d][ci], s), "record op pk cons", &tp);
++        tp_reduce::quant_rot_with_peak(tp.rot[d].as<float>(), tp.pk_g[d].as<float>(), tp.codes[d].as<std::int8_t>(),
++                                       tp.scale[d].as<float>(), nc, k_local_k, s);
++        tp_reduce::gemm_sm75_probe(tp.codes[d].as<const std::int8_t>(), tp.scale[d].as<const float>(),
++                                   static_cast<const std::int8_t*>(tp.weights[d].blocks[block].out.codes),
++                                   tp.weights[d].blocks[block].out.scale, nc, k_hidden, k_local_k,
++                                   tp.acc[d].as<std::int32_t>(), 1, s);
++        ck(cudaEventRecord(tp.ev_op_acc_prod[d][ci], s), "record op acc prod", &tp);
++      }
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(op l3)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        ck(cudaStreamWaitEvent(s, tp.ev_op_acc_prod[peer][ci], 0), "wait op acc prod", &tp);
++        tp_reduce::reduce_i32_epilogue(tp.acc[d].as<std::int32_t>(), tp.acc[peer].as<std::int32_t>(), nullptr,
++                                       tp.scale[d].as<float>(), tp.weights[d].blocks[block].out.scale,
++                                       tp.y_chunk[d].as<__nv_bfloat16>(), nc, k_hidden, true, s);
++        ck(cudaEventRecord(tp.ev_op_acc_cons[d][ci], s), "record op acc cons", &tp);
++        const float* table_d = d == 0 ? adaln0 : adaln1;
++        const norm::Range* rg = d == 0 ? ranges0 : ranges1;
++        const std::int32_t* rm = d == 0 ? row_mod0 : row_mod1;
++        tp_reduce::gate_add_bf16(d == 0 ? h0 : h1, tp.y_chunk[d].as<__nv_bfloat16>(), table_d + 2 * k_hidden,
++                                 6 * k_hidden, rg, count, rm, r0, nc, k_hidden, s);
++        ck(cudaGetLastError(), "tp out_proj kernels", &tp);
++      }
++    }
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(op end)", &tp);
++      if (timing) ck(cudaEventRecord(tp.ev_stage[d][2], d == 0 ? s0 : s1), "cudaEventRecord stage2", &tp);
++    }
++
++    // MLP: FC1 row-parallel swiglu + P3 PUSH (peak push + int32 partial push).
++    const int last_chunk = n_chunks - 1;
++    for (int ci = 0; ci < n_chunks; ++ci) {
++      const int r0 = ci * chunk;
++      const int nc = std::min(chunk, n - r0);
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(mlp l1)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        if (ci > 0) {
++          ck(cudaStreamWaitEvent(s, tp.ev_mlp_pt_cons[peer][ci - 1], 0), "wait mlp pt cons", &tp);
++          ck(cudaStreamWaitEvent(s, tp.ev_mlp_pk_cons[peer][ci - 1], 0), "wait mlp pk cons", &tp);
++        } else {
++          ck(cudaStreamWaitEvent(s, tp.ev_op_pk_cons[peer][last_chunk], 0), "wait op pk cons last", &tp);
++          ck(cudaStreamWaitEvent(s, tp.ev_op_acc_cons[peer][last_chunk], 0), "wait op acc cons last", &tp);
++        }
++        const TpBlockWeights& wb = tp.weights[d].blocks[block];
++        __nv_bfloat16* h_d = d == 0 ? h0 : h1;
++        const float* table_d = d == 0 ? adaln0 : adaln1;
++        const norm::Range* rg = d == 0 ? ranges0 : ranges1;
++        const std::int32_t* rm = d == 0 ? row_mod0 : row_mod1;
++        const linear::Norm norm2{wb.norm2, eps, table_d + 3 * k_hidden, table_d + 4 * k_hidden, 6 * k_hidden, rg,
++                                 count, std::nullopt, rm};
++        linear::Coded fc = linear::quantize_norm(linear::Format::int8, linear::Path::base, norm2, h_d, r0, nc,
++                                                 k_hidden, tp.ws_q[d].ptr, s, nullptr, nullptr);
++        linear::multiply_swiglu(linear::Format::int8, linear::Path::base, fc, wb.fc1,
++                                tp.act_l[d].as<__nv_bfloat16>(), s);
++        tp_reduce::rot_peak_bf16(tp.act_l[d].as<__nv_bfloat16>(), nc, k_local_ffn, tp.rot_l[d].as<float>(),
++                                 tp.pk_ll[d].as<float>(), s);
++        ck(cudaEventRecord(tp.ev_mlp_pk_prod[d][ci], s), "record mlp pk prod", &tp);
++      }
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(mlp l2)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        ck(cudaStreamWaitEvent(s, tp.ev_mlp_pk_prod[peer][ci], 0), "wait mlp pk prod", &tp);
++        ck(cudaMemcpyPeerAsync(tp.pk_peer_l[d].ptr, d, tp.pk_ll[peer].ptr, peer, std::size_t(nc) * sizeof(float), s),
++           "P2P mlp peak push", &tp);
++        tp_reduce::max_peaks(tp.pk_ll[d].as<float>(), tp.pk_peer_l[d].as<float>(), tp.pk_g_l[d].as<float>(), nc, s);
++        ck(cudaEventRecord(tp.ev_mlp_pk_cons[d][ci], s), "record mlp pk cons", &tp);
++        tp_reduce::quant_rot_with_peak(tp.rot_l[d].as<float>(), tp.pk_g_l[d].as<float>(),
++                                       tp.codes_l[d].as<std::int8_t>(), tp.scale_l[d].as<float>(), nc, k_local_ffn, s);
++      }
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(mlp l3)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        tp_reduce::gemm_sm75_probe(tp.codes_l[d].as<const std::int8_t>(), tp.scale_l[d].as<const float>(),
++                                   static_cast<const std::int8_t*>(tp.weights[d].blocks[block].fc2.codes),
++                                   tp.weights[d].blocks[block].fc2.scale, nc, k_hidden, k_local_ffn,
++                                   tp.part_a[d].as<std::int32_t>(), 1, s);
++        ck(cudaEventRecord(tp.ev_mlp_pt_prod[d][ci], s), "record mlp pt prod", &tp);
++      }
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(mlp l4)", &tp);
++        cudaStream_t s = d == 0 ? s0 : s1;
++        const int peer = 1 - d;
++        ck(cudaStreamWaitEvent(s, tp.ev_mlp_pt_prod[peer][ci], 0), "wait mlp pt prod", &tp);
++        ck(cudaMemcpyPeerAsync(tp.part_recv[d].ptr, d, tp.part_a[peer].ptr, peer,
++                               std::size_t(nc) * k_hidden * sizeof(std::int32_t), s),
++           "P2P mlp partial push", &tp);
++        tp_reduce::reduce_i32_epilogue(tp.part_a[d].as<std::int32_t>(), tp.part_recv[d].as<std::int32_t>(), nullptr,
++                                       tp.scale_l[d].as<float>(), tp.weights[d].blocks[block].fc2.scale,
++                                       tp.y_work[d].as<__nv_bfloat16>() + std::size_t(r0) * k_hidden, nc, k_hidden, true,
++                                       s);
++        ck(cudaEventRecord(tp.ev_mlp_pt_cons[d][ci], s), "record mlp pt cons", &tp);
++        ck(cudaGetLastError(), "tp mlp kernels", &tp);
++      }
++    }
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(mlp gate)", &tp);
++      cudaStream_t s = d == 0 ? s0 : s1;
++      const float* table_d = d == 0 ? adaln0 : adaln1;
++      const norm::Range* rg = d == 0 ? ranges0 : ranges1;
++      const std::int32_t* rm = d == 0 ? row_mod0 : row_mod1;
++      tp_reduce::gate_add_bf16(d == 0 ? h0 : h1, tp.y_work[d].as<__nv_bfloat16>(), table_d + 5 * k_hidden,
++                               6 * k_hidden, rg, count, rm, 0, n, k_hidden, s);
++      ck(cudaGetLastError(), "tp mlp gate", &tp);
++      if (timing) ck(cudaEventRecord(tp.ev_stage[d][3], s), "cudaEventRecord stage3", &tp);
++    }
++
++    // Acyclic block-end cross wait: record each rank's completion, then each stream waits peer.
++    for (int d = 0; d < k_tp_cards; ++d) {
++      if (tp.test_fail_rank == d && block == tp.test_fail_block)
++        tp_unsupported("test_fail_rank_" + std::to_string(d),
++                       "block=" + std::to_string(block));
++      ck_dev(d, "cudaSetDevice(blk end record)", &tp);
++      ck(cudaEventRecord(tp.ev_blk_end[d], d == 0 ? s0 : s1), "cudaEventRecord ev_blk_end", &tp);
++    }
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(blk end wait)", &tp);
++      ck(cudaStreamWaitEvent(d == 0 ? s0 : s1, tp.ev_blk_end[1 - d], 0), "cudaStreamWaitEvent ev_blk_end", &tp);
++    }
++    ck_dev(0, "cudaSetDevice(blk poll)", &tp);
++
++    // Host completion polling with deadline.
++    const double t_poll0 = now_ms();
++    bool done[2] = {false, false};
++    while (!(done[0] && done[1])) {
++      for (int d = 0; d < k_tp_cards; ++d) {
++        if (done[d]) continue;
++        ck_dev(d, "cudaSetDevice(blk query)", &tp);
++        const cudaError_t q = cudaEventQuery(tp.ev_blk_end[d]);
++        if (q == cudaSuccess) {
++          done[d] = true;
++        } else if (q != cudaErrorNotReady) {
++          ck(q, "cudaEventQuery(ev_blk_end)", &tp);
++        } else {
++          (void)cudaGetLastError();
++        }
++      }
++      if (!(done[0] && done[1])) {
++        if (now_ms() - t_poll0 > double(tp.block_timeout_ms)) {
++          const std::string msg = "TELA_TP_TIMEOUT: block=" + std::to_string(block) + " eval=" +
++                                  std::to_string(eval_idx) + " rank0_done=" + (done[0] ? "1" : "0") +
++                                  " rank1_done=" + (done[1] ? "1" : "0") +
++                                  " last_completed_block=" + std::to_string(block - 1);
++          tp.aborted = true;
++          tp.abort_reason = msg;
++          dump_perf_json(tp);
++          dump_mem_json(tp);
++          std::fprintf(stderr, "%s\n", msg.c_str());
++          std::fflush(stderr);
++          std::_Exit(70);
++        }
++        std::this_thread::yield();
++      }
++    }
++    for (int d = 0; d < k_tp_cards; ++d) {
++      ck_dev(d, "cudaSetDevice(blk check)", &tp);
++      const cudaError_t le = cudaGetLastError();
++      if (le != cudaSuccess) ck(le, "block async error", &tp);
++    }
++    ck_dev(0, "cudaSetDevice(blk end)", &tp);
++    wd_disarm(tp);
++    const double t_poll1 = now_ms();
++    const double barrier_ms = t_poll1 - t_poll0;
++    tp.cur_barrier_ms += barrier_ms;
++    tp.cur_block_wall_ms[block] = t_poll1 - tb0;
++    cur_blocks_ms += tp.cur_block_wall_ms[block];
++    if (timing) {
++      for (int d = 0; d < k_tp_cards; ++d) {
++        ck_dev(d, "cudaSetDevice(stage timing)", &tp);
++        float ms[3] = {0.f, 0.f, 0.f};
++        ck(cudaEventElapsedTime(&ms[0], tp.ev_stage[d][0], tp.ev_stage[d][1]), "elapsed stage attn", &tp);
++        ck(cudaEventElapsedTime(&ms[1], tp.ev_stage[d][1], tp.ev_stage[d][2]), "elapsed stage out", &tp);
++        ck(cudaEventElapsedTime(&ms[2], tp.ev_stage[d][2], tp.ev_stage[d][3]), "elapsed stage mlp", &tp);
++        for (int k = 0; k < 3; ++k) tp.cur_stage_ms[d][k] += double(ms[k]);
++      }
++      ck_dev(0, "cudaSetDevice(stage timing end)", &tp);
++    }
++
++    // Optional digest / full bf16 dump for bit-exact comparison with G=1.
++    if (tp.digest_enabled) {
++      const std::size_t hbytes = std::size_t(n) * k_hidden * sizeof(__nv_bfloat16);
++      tp.digest_host.resize(std::size_t(n) * k_hidden);
++      ck_dev(0, "cudaSetDevice(digest r0)", &tp);
++      ck(cudaMemcpy(tp.digest_host.data(), h0, hbytes, cudaMemcpyDeviceToHost), "cudaMemcpy digest rank0", &tp);
++      std::uint64_t h_r0 = fnv1a64(tp.digest_host.data(), hbytes);
++      std::uint64_t h_r1 = 0;
++      const bool need_r1 = tp.hash_rank1 || list_contains(tp.dump_blocks, block);
++      if (need_r1) {
++        tp.digest_host_peer.resize(std::size_t(n) * k_hidden);
++        ck_dev(1, "cudaSetDevice(digest r1)", &tp);
++        ck(cudaMemcpy(tp.digest_host_peer.data(), h1, hbytes, cudaMemcpyDeviceToHost), "cudaMemcpy digest rank1",
++           &tp);
++        h_r1 = fnv1a64(tp.digest_host_peer.data(), hbytes);
++        ck_dev(0, "cudaSetDevice(digest r0)", &tp);
++      }
++      if (tp.digest_out.is_open() || !tp.digest_dir.empty()) {
++        if (!tp.digest_out.is_open()) {
++          const std::string path = tp.digest_dir + "/tp_digest.jsonl";
++          tp.digest_out.open(path, std::ios::out | std::ios::trunc);
++        }
++        if (tp.digest_out.is_open()) {
++          tp.digest_out << "{\"kind\":\"tp\",\"eval\":" << eval_idx << ",\"block\":" << block << ",\"rows\":" << n
++                        << ",\"rank0\":\"" << hex64(h_r0) << "\",\"rank1\":\""
++                        << (need_r1 ? hex64(h_r1) : std::string()) << "\"}\n";
++          tp.digest_out.flush();
++        }
++      }
++      if (list_contains(tp.dump_blocks, block) && list_contains(tp.dump_evals, eval_idx)) {
++        const std::string base = tp.digest_dir + "/tp_e" + std::to_string(eval_idx) + "_b" +
++                                 std::to_string(block) + ".bin";
++        write_bin_file(base, tp.digest_host.data(), hbytes);
++        if (need_r1)
++          write_bin_file(tp.digest_dir + "/tp1_e" + std::to_string(eval_idx) + "_b" + std::to_string(block) + ".bin",
++                         tp.digest_host_peer.data(), hbytes);
++      }
++      ck_dev(0, "cudaSetDevice(digest end)", &tp);
++    }
++
++    tp.stats_valid[std::size_t(block)] = true;
++
++    if (model.progress && model.progress->on_block &&
++        (((block + 1) % 5 == 0) || block + 1 == block_count)) {
++      ck_dev(0, "cudaSetDevice(progress)", &tp);
++      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, s0);
++    }
++    ck_dev(0, "cudaSetDevice(pace)", &tp);
++    gpu::pace(s0);
++    ck_dev(0, "cudaSetDevice(blk next)", &tp);
++
++    if (block == 0 && eval_idx == 0) tp_mem_point(model, "M12");
++    if ((block % 10) == 0 || block + 1 == blk_end) tp_mem_point(model, "M13");
++  }
++  tp_mem_point(model, "M14");
++  if (eval_idx > 0) tp_mem_point(model, "M15");
++
++  const double t_eval1 = now_ms();
++  double hcopy_ms = 0;
++  if (timing) {
++    ck_dev(1, "cudaSetDevice(hcopy timing)", &tp);
++    float ms = 0.f;
++    ck(cudaEventElapsedTime(&ms, tp.ev_h_copy_start, tp.ev_h_copy_end), "elapsed hcopy", &tp);
++    hcopy_ms = double(ms);
++    ck_dev(0, "cudaSetDevice(hcopy timing end)", &tp);
++  }
++  tp.cur_hcopy_ms = hcopy_ms;
++  tp.perf.eval_wall_ms.push_back(t_eval1 - t_eval0);
++  tp.perf.eval_blocks_ms.push_back(cur_blocks_ms);
++  tp.perf.eval_hcopy_ms.push_back(hcopy_ms);
++  tp.perf.eval_barrier_ms.push_back(tp.cur_barrier_ms);
++  for (int d = 0; d < k_tp_cards; ++d) {
++    tp.perf.eval_attn_ms[d].push_back(tp.cur_stage_ms[d][0]);
++    tp.perf.eval_out_ms[d].push_back(tp.cur_stage_ms[d][1]);
++    tp.perf.eval_mlp_ms[d].push_back(tp.cur_stage_ms[d][2]);
++  }
++  for (int block = blk_begin; block < blk_end; ++block) tp.perf.block_wall_ms.push_back(tp.cur_block_wall_ms[block]);
++  if (tp.digest_out.is_open()) tp.digest_out.flush();
++  dump_perf_json(tp);
++  dump_mem_json(tp);
++}
++
++void tp_release(Model& model) noexcept {
++  if (!model.tp) return;
++  try {
++    TpRuntime& tp = *model.tp;
++    wd_disarm(tp);
++    for (int d = 0; d < k_tp_cards; ++d) {
++      tp.weights[d].arena.free();
++      tp.weights[d].blocks.fill({});
++    }
++    free_scratch(tp);
++    double m[2] = {0, 0};
++    for (int d = 0; d < k_tp_cards; ++d) {
++      if (cudaSetDevice(d) == cudaSuccess) {
++        std::size_t free_b = 0, total_b = 0;
++        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
++          m[d] = double(total_b - free_b) / (1024.0 * 1024.0);
++      }
++    }
++    (void)cudaSetDevice(0);
++    (void)cudaGetLastError();
++    tp.mem_points.push_back({"M16", {m[0], m[1]}});
++    for (int d = 0; d < k_tp_cards; ++d) tp.mem.non_dit_peak_mib[d] = std::max(tp.mem.non_dit_peak_mib[d], m[d]);
++    dump_perf_json(tp);
++    dump_mem_json(tp);
++    tp.loaded = false;
++  } catch (...) {
++  }
++  model.tp.reset();
++}
++
++// ---------------------------------------------------------------------------
++// Env-gated sampler latent capture (C3.3 step-by-step bit-exact comparison)
++// ---------------------------------------------------------------------------
++
++void tp3_latent_capture(const char* tag, int step, const float* d_ptr, std::size_t floats, cudaStream_t stream) {
++  static const std::string dir = env_str("TELA_TP_LATENT_DIR");
++  if (dir.empty() || d_ptr == nullptr || floats == 0) return;
++  const std::size_t bytes = floats * sizeof(float);
++  std::vector<float> host(floats);
++  if (cudaStreamSynchronize(stream) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  if (cudaMemcpy(host.data(), d_ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  const std::uint64_t h = fnv1a64(host.data(), bytes);
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  std::ofstream f(dir + "/latent.jsonl", std::ios::out | std::ios::app);
++  if (f) {
++    f << "{\"tag\":\"" << tag << "\",\"step\":" << step << ",\"floats\":" << floats
++      << ",\"hash\":\"" << hex64(h) << "\"}\n";
++    f.flush();
++  }
++  if (env_flag("TELA_TP_LATENT_DUMP", false)) {
++    write_bin_file(dir + "/" + tag + "_s" + std::to_string(step) + ".bin", host.data(), bytes);
++  }
++}
++
++// ---------------------------------------------------------------------------
++// G=1 baseline capture hooks (bit-exact per-block hashes / dumps)
++// ---------------------------------------------------------------------------
++
++namespace {
++
++struct G1Capture {
++  bool active = false;
++  bool hash = true;
++  std::string dir;
++  std::ofstream digest;
++  bool digest_opened = false;
++  bool dump_input = false;
++  std::vector<int> blocks;
++  std::vector<int> evals;
++};
++
++G1Capture& g1_capture() {
++  static G1Capture cfg = [] {
++    G1Capture c;
++    c.dir = env_str("TELA_TP_G1_DUMP_DIR");
++    c.active = !c.dir.empty();
++    if (!c.active) return c;
++    c.hash = env_flag("TELA_TP_G1_HASH", true);
++    c.dump_input = env_flag("TELA_TP_G1_DUMP_INPUT", true);
++    c.blocks = parse_index_list(env_str("TELA_TP_G1_DUMP_BLOCKS"), "TELA_TP_G1_DUMP_BLOCKS");
++    c.evals = parse_index_list(env_str("TELA_TP_G1_DUMP_EVALS"), "TELA_TP_G1_DUMP_EVALS");
++    if (c.evals.empty()) c.evals.push_back(0);
++    std::error_code ec;
++    std::filesystem::create_directories(c.dir, ec);
++    return c;
++  }();
++  return cfg;
++}
++
++void g1_ensure_digest(G1Capture& c) {
++  if (c.digest_opened) return;
++  c.digest_opened = true;
++  std::string path = env_str("TELA_TP_G1_DIGEST_OUT");
++  if (path.empty()) path = c.dir + "/g1_digest.jsonl";
++  c.digest.open(path, std::ios::out | std::ios::trunc);
++}
++
++}  // namespace
++
++bool tp3_g1_capture_active() { return g1_capture().active; }
++
++void tp3_g1_before_block(Model& model, int eval_idx, int block, int rows, cudaStream_t stream) {
++  G1Capture& c = g1_capture();
++  if (!c.active || block != 0 || rows <= 0) return;
++  if (!c.dump_input || !list_contains(c.blocks, 0) || !list_contains(c.evals, eval_idx)) return;
++  const Buffers& b = model.buffers;
++  const std::size_t hbytes = std::size_t(rows) * k_hidden * sizeof(__nv_bfloat16);
++  std::vector<__nv_bfloat16> host(std::size_t(rows) * k_hidden);
++  if (cudaStreamSynchronize(stream) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  if (cudaMemcpy(host.data(), b.h, hbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  write_bin_file(c.dir + "/g1_in_e" + std::to_string(eval_idx) + "_b" + std::to_string(block) + ".bin", host.data(),
++                 hbytes);
++}
++
++void tp3_g1_after_block(Model& model, int eval_idx, int eval_count, int block, int rows, cudaStream_t stream) {
++  (void)eval_count;
++  G1Capture& c = g1_capture();
++  if (!c.active || rows <= 0) return;
++  const Buffers& b = model.buffers;
++  const std::size_t hbytes = std::size_t(rows) * k_hidden * sizeof(__nv_bfloat16);
++  std::vector<__nv_bfloat16> host(std::size_t(rows) * k_hidden);
++  if (cudaStreamSynchronize(stream) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  if (cudaMemcpy(host.data(), b.h, hbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
++    (void)cudaGetLastError();
++    return;
++  }
++  if (c.hash) {
++    g1_ensure_digest(c);
++    if (c.digest.is_open()) {
++      const std::uint64_t h = fnv1a64(host.data(), hbytes);
++      c.digest << "{\"kind\":\"g1\",\"eval\":" << eval_idx << ",\"block\":" << block << ",\"rows\":" << rows
++               << ",\"hash\":\"" << hex64(h) << "\"}\n";
++      c.digest.flush();
++    }
++  }
++  if (list_contains(c.blocks, block) && list_contains(c.evals, eval_idx)) {
++    write_bin_file(c.dir + "/g1_e" + std::to_string(eval_idx) + "_b" + std::to_string(block) + ".bin", host.data(),
++                   hbytes);
++  }
++}
++
++}  // namespace tela::model
+--- /dev/null
++++ b/native/src/models/h3/dit_tp.h
+@@ -0,0 +1,229 @@
++#pragma once
++
++#include "models/h3/dit.h"
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++namespace tela { class Safetensors; }
++
++namespace tela::model {
++
++inline constexpr int k_tp_cards = 2;
++inline constexpr int k_tp_local_heads = heads / 2;
++inline constexpr int k_tp_local_k = k_tp_local_heads * head_dim;
++inline constexpr int k_tp_local_ffn = ffn / 2;
++inline constexpr int k_tp_qkv_chunk = 4096;
++inline constexpr int k_tp_reduce_chunk = 4096;
++inline constexpr int k_tp_max_chunks = 120;
++
++// Device buffer with explicit ownership of the device it lives on.
++struct TpDevBuf {
++  int dev = -1;
++  void* ptr = nullptr;
++  std::size_t bytes = 0;
++
++  TpDevBuf() = default;
++  ~TpDevBuf() { free(); }
++  TpDevBuf(const TpDevBuf&) = delete;
++  TpDevBuf& operator=(const TpDevBuf&) = delete;
++  TpDevBuf(TpDevBuf&& o) noexcept : dev(o.dev), ptr(o.ptr), bytes(o.bytes) {
++    o.ptr = nullptr;
++    o.bytes = 0;
++  }
++  TpDevBuf& operator=(TpDevBuf&& o) noexcept {
++    if (this != &o) {
++      free();
++      dev = o.dev;
++      ptr = o.ptr;
++      bytes = o.bytes;
++      o.ptr = nullptr;
++      o.bytes = 0;
++    }
++    return *this;
++  }
++
++  void alloc(int d, std::size_t b);
++  void free() noexcept;
++
++  template <class T>
++  T* as() const noexcept {
++    return static_cast<T*>(ptr);
++  }
++  template <class T>
++  T* at(std::size_t off) const noexcept {
++    return reinterpret_cast<T*>(static_cast<std::byte*>(ptr) + off);
++  }
++};
++
++struct TpBlockWeights {
++  linear::Weight qkv[3]{};
++  linear::Weight out{};
++  linear::Weight fc1{};
++  linear::Weight fc2{};
++  const __nv_bfloat16* norm1 = nullptr;
++  const __nv_bfloat16* norm2 = nullptr;
++  const __nv_bfloat16* q_norm = nullptr;
++  const __nv_bfloat16* k_norm = nullptr;
++  const __nv_bfloat16* adaln = nullptr;
++  const float* adaln_bias = nullptr;
++};
++
++struct TpCardWeights {
++  int dev = -1;
++  TpDevBuf arena;
++  std::array<TpBlockWeights, block_count> blocks{};
++};
++
++struct TpW1Report {
++  bool ran = false;
++  bool ok = false;
++  bool verify = true;
++  std::uint64_t blocks_checked = 0;
++  std::uint64_t tensors_checked = 0;
++  std::uint64_t code_bytes_checked = 0;
++  std::uint64_t scale_values_checked = 0;
++  std::uint64_t norm_bytes_checked = 0;
++  std::uint64_t adaln_values_checked = 0;
++  std::uint64_t code_mismatch_bytes = 0;
++  std::uint64_t scale_mismatch_values = 0;
++  std::uint64_t norm_mismatch_bytes = 0;
++  std::uint64_t adaln_mismatch_values = 0;
++  std::uint64_t full_weight_replicas = 0;
++  std::uint64_t requantized_tensors = 0;
++  std::uint64_t rank0_weight_bytes = 0;
++  std::uint64_t rank1_weight_bytes = 0;
++  std::uint64_t rank0_nonblock_bytes = 0;
++  std::string first_mismatch;
++};
++
++struct TpMemStats {
++  double load_peak_mib[2] = {0, 0};
++  double load_steady_mib[2] = {0, 0};
++  double prepare_peak_mib[2] = {0, 0};
++  double prepare_steady_mib[2] = {0, 0};
++  double run_peak_mib[2] = {0, 0};
++  double non_dit_peak_mib[2] = {0, 0};
++};
++
++struct TpPerfStats {
++  std::vector<double> eval_wall_ms;
++  std::vector<double> eval_blocks_ms;
++  std::vector<double> eval_hcopy_ms;
++  std::vector<double> eval_attn_ms[2];
++  std::vector<double> eval_out_ms[2];
++  std::vector<double> eval_mlp_ms[2];
++  std::vector<double> eval_barrier_ms;
++  std::vector<double> block_wall_ms;
++};
++
++struct TpRuntime {
++  int dev[2] = {0, 1};
++  cudaStream_t st[2] = {nullptr, nullptr};
++  bool owns_st1 = false;
++  cudaEvent_t ev_eval_start = nullptr;
++  cudaEvent_t ev_h_copy_start = nullptr;
++  cudaEvent_t ev_h_copy_end = nullptr;
++  cudaEvent_t ev_blk_end[2] = {nullptr, nullptr};
++  cudaEvent_t ev_stage[2][4] = {};
++
++  cudaEvent_t ev_op_pk_prod[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_op_pk_cons[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_op_acc_prod[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_op_acc_cons[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_mlp_pk_prod[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_mlp_pk_cons[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_mlp_pt_prod[2][k_tp_max_chunks]{};
++  cudaEvent_t ev_mlp_pt_cons[2][k_tp_max_chunks]{};
++
++  TpCardWeights weights[2];
++  TpW1Report w1;
++  bool loaded = false;
++  bool aborted = false;
++  std::string abort_reason;
++
++  TpDevBuf h1;
++  TpDevBuf out_local[2], ws_dense[2], qb[2], kb[2], vb[2], ws_q[2];
++  TpDevBuf rot[2], pk_l[2], pk_g[2], scale[2], codes[2], acc[2], y_chunk[2];
++  TpDevBuf act_l[2], rot_l[2], pk_ll[2], pk_peer_l[2], pk_g_l[2], scale_l[2], codes_l[2], part_a[2], part_recv[2];
++  TpDevBuf y_work[2], stats[2], v_next[2], order[2];
++  TpDevBuf rope1, curve1, ranges1, row_mod1, adaln1;
++
++  int cap_rows = 0, cap_timesteps = 0, cap_range_count = 0, cap_row_mod_stride = 0, cap_eval_count = 0;
++  int cap_chunk = 0;
++  int cur_rows = 0, cur_timesteps = 0, cur_range_count = 0, cur_row_mod_stride = 0, cur_eval_count = 0;
++  int cur_chunk = 0;
++
++  std::array<bool, block_count> stats_valid{};
++  const layout::Layout* last_layout = nullptr;
++
++  int mode = 0;  // 0 correctness, 1 profiling, 2 performance
++  int block_timeout_ms = 60000;
++  int test_fail_rank = -1;
++  int test_fail_block = -1;
++  bool w1_verify = true;
++  bool digest_enabled = false;
++  std::string digest_dir;
++  std::vector<int> dump_blocks;
++  std::vector<int> dump_evals;
++  std::ofstream digest_out;
++  std::string perf_out;
++  std::vector<__nv_bfloat16> digest_host;
++  std::vector<__nv_bfloat16> digest_host_peer;
++  bool hash_rank1 = false;
++  int only_block = -1;
++  std::string init_h_path;
++  std::string w1_out;
++  std::string mem_out;
++
++  std::thread watchdog_thread;
++  std::atomic<std::int64_t> watchdog_deadline_ns{0};
++  std::atomic<bool> watchdog_stop{false};
++  std::vector<std::pair<std::string, std::array<double, 2>>> mem_points;
++  std::uint64_t last_arena_bytes[2] = {0, 0};
++  std::uint64_t last_scratch_bytes[2] = {0, 0};
++
++  TpMemStats mem;
++  TpPerfStats perf;
++  double cur_block_wall_ms[block_count] = {};
++  double cur_stage_ms[2][3] = {};
++  double cur_hcopy_ms = 0;
++  double cur_barrier_ms = 0;
++  bool perf_dumped = false;
++
++  TpRuntime();
++  ~TpRuntime();
++  TpRuntime(const TpRuntime&) = delete;
++  TpRuntime& operator=(const TpRuntime&) = delete;
++};
++
++bool tp_enabled();
++[[noreturn]] void tp_unsupported(const std::string& option, const std::string& value);
++void tp_attach_and_load(Model& model, const std::filesystem::path& checkpoint, const Safetensors& file,
++                        cudaStream_t stream);
++void tp_validate_request(const Model& model, const Request& request, const plan::Settings& attention);
++void tp_prepare(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
++void tp_run_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count, float sigma,
++                   const Modulation& mod, const plan::Settings& attention, cudaStream_t stream);
++void tp_release(Model& model) noexcept;
++void tp_mem_point(Model& model, const char* tag);
++
++void tp3_latent_capture(const char* tag, int step, const float* d_ptr, std::size_t floats, cudaStream_t stream);
++bool tp3_g1_capture_active();
++void tp3_g1_before_block(Model& model, int eval_idx, int block, int rows, cudaStream_t stream);
++void tp3_g1_after_block(Model& model, int eval_idx, int eval_count, int block, int rows, cudaStream_t stream);
++
++}  // namespace tela::model
+--- /dev/null
++++ b/native/src/models/h3/mgpu.cpp
+@@ -0,0 +1,494 @@
++#include "models/h3/mgpu.h"
++
++#include "core/check.h"
++#include "core/log.h"
++#include "gpu/profile.h"
++#include "models/h3/dit_sampler_internal.h"
++
++#include <cuda_runtime.h>
++
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <format>
++#include <fstream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace tela::model {
++
++namespace {
++
++struct ScopedDev {
++  int prev = -1;
++  bool changed = false;
++  explicit ScopedDev(int target) {
++    if (cudaGetDevice(&prev) != cudaSuccess) prev = -1;
++    if (prev != target) {
++      CUDA_CHECK(cudaSetDevice(target));
++      changed = true;
++    }
++  }
++  ~ScopedDev() {
++    if (changed && prev >= 0) (void)cudaSetDevice(prev);
++  }
++};
++
++constexpr std::size_t align256(std::size_t v) noexcept { return (v + 255u) & ~std::size_t(255u); }
++
++void enable_peer_one_way(int from_dev, int to_dev) {
++  ScopedDev guard(from_dev);
++  int can = 0;
++  CUDA_CHECK(cudaDeviceCanAccessPeer(&can, from_dev, to_dev));
++  if (!can) {
++    throw std::runtime_error(std::format("device2: P2P access not available between GPU{} and GPU{}", from_dev, to_dev));
++  }
++  const cudaError_t err = cudaDeviceEnablePeerAccess(to_dev, 0);
++  if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
++    throw std::runtime_error(std::format("device2: cudaDeviceEnablePeerAccess({} -> {}) failed: {}", from_dev, to_dev,
++                                         cudaGetErrorString(err)));
++  }
++  (void)cudaGetLastError();
++}
++
++std::string mgpu_debug_env(const char* key, const char* def) {
++  const char* v = std::getenv(key);
++  return (v && *v) ? std::string(v) : std::string(def);
++}
++
++bool mgpu_debug_sync_on() {
++  static const bool on = mgpu_debug_env("TELA_MGPU_DEBUG_SYNC", "0") == "1";
++  return on;
++}
++
++std::string mgpu_debug_role() { return mgpu_debug_env("TELA_MGPU_DEBUG_ROLE", ""); }
++std::string mgpu_debug_dir() { return mgpu_debug_env("TELA_MGPU_DEBUG_DIR", "/tmp/mgpu_debug"); }
++
++float bf16_bits_to_float(std::uint16_t bits) {
++  std::uint32_t raw = static_cast<std::uint32_t>(bits) << 16;
++  float f = 0.f;
++  std::memcpy(&f, &raw, sizeof(f));
++  return f;
++}
++
++// Capture or compare an h tensor [numel elements, hidden columns] at a named checkpoint.
++// Reference mode writes ref_<tag>.bin; compare mode reads it and reports bit/float stats.
++void mgpu_debug_checkpoint(const __nv_bfloat16* ptr, std::size_t numel, int dev, cudaStream_t stream,
++                           const std::string& tag, const std::string& label = "") {
++  if (!mgpu_debug_sync_on()) return;
++  const std::string role = mgpu_debug_role();
++  ScopedDev sd(dev);
++  std::vector<std::uint16_t> got(numel, 0);
++  CUDA_CHECK(cudaMemcpyAsync(got.data(), ptr, numel * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
++  CUDA_CHECK(cudaStreamSynchronize(stream));
++
++  const std::string dir = mgpu_debug_dir();
++  std::error_code ec;
++  std::filesystem::create_directories(dir, ec);
++  const std::string path = dir + "/ref_" + tag + ".bin";
++
++  if (role == "reference") {
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(got.data()), static_cast<std::streamsize>(numel * sizeof(std::uint16_t)));
++    out.close();
++    log("mgpu-debug", std::format("saved {} elements={}", tag, numel));
++    return;
++  }
++  if (role != "compare") return;
++
++  std::ifstream in(path, std::ios::binary | std::ios::ate);
++  if (!in) {
++    log("mgpu-debug", std::format("COMPARE {} missing reference file {}", tag, path));
++    return;
++  }
++  const auto size = in.tellg();
++  in.seekg(0);
++  std::vector<std::uint16_t> ref(numel, 0);
++  if (size != static_cast<std::streamoff>(numel * sizeof(std::uint16_t))) {
++    log("mgpu-debug", std::format("COMPARE {} SIZE MISMATCH ref_bytes={} expected={}", tag,
++                                  static_cast<long long>(size),
++                                  static_cast<unsigned long long>(numel * sizeof(std::uint16_t))));
++    return;
++  }
++  in.read(reinterpret_cast<char*>(ref.data()), size);
++
++  std::size_t mismatch = 0, mrows = 0, first_idx = numel;
++  int first_mrow = -1, last_mrow = -1;
++  double max_abs = 0.0, sum_abs = 0.0;
++  constexpr std::size_t kHidden = 5376;
++  for (std::size_t i = 0; i < numel; ++i) {
++    if (ref[i] != got[i]) {
++      ++mismatch;
++      if (first_idx == numel) first_idx = i;
++      const int row = static_cast<int>(i / kHidden);
++      if (first_mrow < 0) first_mrow = row;
++      last_mrow = row;
++      const float r = bf16_bits_to_float(ref[i]);
++      const float g = bf16_bits_to_float(got[i]);
++      const double d = std::fabs(double(r) - double(g));
++      if (d > max_abs) max_abs = d;
++      sum_abs += d;
++    }
++  }
++  mrows = mismatch ? static_cast<std::size_t>((last_mrow - first_mrow)) + 1 : 0;
++  (void)mrows;
++  const double mean_abs = mismatch ? sum_abs / double(mismatch) : 0.0;
++  const std::string& shown = label.empty() ? tag : label;
++  if (mismatch == 0) {
++    log("mgpu-debug", std::format("COMPARE {} equal=1 mismatch=0/{}", shown, numel));
++  } else {
++    const std::size_t frow = first_idx / kHidden, fcol = first_idx % kHidden;
++    log("mgpu-debug", std::format(
++                          "COMPARE {} equal=0 mismatch={}/{} ratio={:.4f} max_abs={:.6g} mean_abs={:.6g} "
++                          "first_idx={} (row={},col={}) ref={:.6g} got={:.6g} row_span=[{},{}]",
++                          shown, mismatch, numel, double(mismatch) / double(numel), max_abs, mean_abs, first_idx, frow,
++                          fcol, bf16_bits_to_float(ref[first_idx]), bf16_bits_to_float(got[first_idx]), first_mrow,
++                          last_mrow));
++  }
++}
++
++void mgpu_debug_log_buffers(const char* who, const Buffers& b) {
++  log("mgpu-debug", std::format("{} qkv_chunk={} swiglu_chunk={} swiglu_quant={} head_groups={} timesteps={} "
++                                "range_count={} row_mod_stride={} attn_ws_bytes={} attn_scratch={} out_scratch={} "
++                                "mlp_scratch={} skip_reuse={}",
++                                who, b.qkv_chunk, b.swiglu_chunk, b.swiglu_quant ? 1 : 0, b.head_groups, b.timesteps,
++                                b.range_count, b.row_mod_stride, b.attn_ws_bytes, b.attn_scratch_bytes,
++                                b.out_scratch_bytes, b.mlp_scratch_bytes, b.skip_reuse ? 1 : 0));
++}
++
++}  // namespace
++
++bool mgpu_debug_reference_enabled() { return mgpu_debug_sync_on() && mgpu_debug_role() == "reference"; }
++
++struct MgGpuRuntime {
++  Model comp;
++  int device0 = 0;
++  int device1 = 1;
++  int split = 25;
++  void* slab = nullptr;
++  std::size_t slab_bytes = 0;
++  float* inv_freq_dev = nullptr;
++  float* curve_table_dev = nullptr;
++  cudaStream_t s1 = nullptr;
++  cudaEvent_t ev0_ready = nullptr;  // created on device0
++  cudaEvent_t ev1_ready = nullptr;  // created on device1
++
++  std::size_t prep_rows = 0;
++  std::size_t prep_floats = 0;
++  std::size_t prep_text_size = 0;
++  int prep_eval_count = 0;
++  const void* prep_layout_addr = nullptr;
++  bool tables_ready = false;
++
++  ~MgGpuRuntime() {
++    try {
++      int prev = -1;
++      if (cudaGetDevice(&prev) != cudaSuccess) prev = -1;
++      if (s1) {
++        (void)cudaSetDevice(device1);
++        (void)cudaStreamSynchronize(s1);
++      }
++      (void)cudaSetDevice(device1);
++      comp.arena.release();
++      if (slab) {
++        (void)cudaSetDevice(device1);
++        (void)cudaFree(slab);
++        slab = nullptr;
++      }
++      if (inv_freq_dev) {
++        (void)cudaSetDevice(device1);
++        (void)cudaFree(inv_freq_dev);
++        inv_freq_dev = nullptr;
++      }
++      if (curve_table_dev) {
++        (void)cudaSetDevice(device1);
++        (void)cudaFree(curve_table_dev);
++        curve_table_dev = nullptr;
++      }
++      if (ev1_ready) {
++        (void)cudaSetDevice(device1);
++        (void)cudaEventDestroy(ev1_ready);
++        ev1_ready = nullptr;
++      }
++      if (s1) {
++        (void)cudaSetDevice(device1);
++        (void)cudaStreamDestroy(s1);
++        s1 = nullptr;
++      }
++      if (ev0_ready) {
++        (void)cudaSetDevice(device0);
++        (void)cudaEventDestroy(ev0_ready);
++        ev0_ready = nullptr;
++      }
++      if (prev >= 0) (void)cudaSetDevice(prev);
++    } catch (...) {
++    }
++  }
++};
++
++void mgpu_load_companion(Model& model, const Options& opts, const lora::Stack& stack,
++                         const W4A4LoadOptions& w4a4, cudaStream_t stream) {
++  if (opts.device2 < 0) return;
++  const int dev0 = opts.device;
++  const int dev1 = opts.device2;
++  const int split = opts.split_block;
++  if (dev1 == dev0) throw std::runtime_error("device2 must differ from --device");
++  if (split < 1 || split >= block_count) {
++    throw std::runtime_error(std::format("split-block must be in [1, {}], got {}", block_count - 1, split));
++  }
++  int count = 0;
++  CUDA_CHECK(cudaGetDeviceCount(&count));
++  if (dev1 >= count) throw std::runtime_error(std::format("device2 {} out of range ({} CUDA devices)", dev1, count));
++  if (model.mgpu && model.mgpu_device2 == dev1 && model.mgpu_split_block == split) return;
++
++  if (model.branch_heap.used() > 0 || model.buffers.branch_streamed) {
++    throw std::runtime_error("device2: branch LoRA blocks are not supported yet; load without branch LoRA");
++  }
++  if (model.ref_lora != nullptr) {
++    throw std::runtime_error("device2: ref-LoRA is not supported yet");
++  }
++  if (model.controlnet != nullptr) {
++    throw std::runtime_error("device2: ControlNet DiT branch is not supported yet");
++  }
++
++  enable_peer_one_way(dev0, dev1);
++  enable_peer_one_way(dev1, dev0);
++
++  auto rt = std::make_shared<MgGpuRuntime>();
++  rt->device0 = dev0;
++  rt->device1 = dev1;
++  rt->split = split;
++
++  {
++    ScopedDev guard0(dev0);
++    CUDA_CHECK(cudaEventCreateWithFlags(&rt->ev0_ready, cudaEventDisableTiming));
++  }
++
++  std::size_t slab_total = 0;
++  {
++    ScopedDev guard1(dev1);
++    CUDA_CHECK(cudaStreamCreateWithFlags(&rt->s1, cudaStreamNonBlocking));
++    CUDA_CHECK(cudaEventCreateWithFlags(&rt->ev1_ready, cudaEventDisableTiming));
++
++    W4A4LoadOptions w4 = w4a4;
++    w4.force_host_refiner = false;
++    w4.vram_budget = 0;
++    w4.on_calibrate = nullptr;
++    // model::load does not set Model::profile; Pipeline sets it externally via pick_profile.
++    // The companion Model must use GPU1's profile so precision paths/facts match single-card.
++    rt->comp.profile = model::pick_profile(gpu::read(dev1), opts);
++    model::load(rt->comp, opts.checkpoint, stack, rt->s1, w4);
++    // Make sure every block is physically resident in the companion heap before compacting.
++    CUDA_CHECK(cudaStreamSynchronize(rt->s1));
++    const std::size_t heap_end = rt->comp.weights.block_offset[block_count - 1] +
++                                 rt->comp.weights.block_bytes[block_count - 1];
++    if (rt->comp.heap.used() < heap_end || rt->comp.heap.mapped() < heap_end) {
++      rt->comp.heap.set_resident(heap_end, rt->s1, HostPin::unpinned);
++      CUDA_CHECK(cudaStreamSynchronize(rt->s1));
++    }
++
++    const Weights& w = rt->comp.weights;
++    std::vector<std::size_t> slot_off(block_count, 0);
++    for (int i = split; i < block_count; ++i) {
++      slab_total = align256(slab_total);
++      slot_off[i] = slab_total;
++      slab_total += w.block_bytes[i];
++    }
++    slab_total = align256(slab_total);
++
++    std::unique_ptr<std::byte, decltype(&std::free)> host_buf(
++        static_cast<std::byte*>(std::malloc(slab_total)), &std::free);
++    if (!host_buf) throw std::bad_alloc();
++
++    const std::uintptr_t heap_base = rt->comp.heap.base_address();
++    for (int i = split; i < block_count; ++i) {
++      CUDA_CHECK(cudaMemcpyAsync(host_buf.get() + slot_off[i], reinterpret_cast<const void*>(heap_base + w.block_offset[i]),
++                                 w.block_bytes[i], cudaMemcpyDeviceToHost, rt->s1));
++    }
++
++    CUDA_CHECK(cudaMalloc(&rt->inv_freq_dev, std::size_t(rope_freqs) * sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&rt->curve_table_dev, std::size_t(curve_rows) * curve_dim * sizeof(float)));
++    CUDA_CHECK(cudaMemcpyAsync(rt->inv_freq_dev, w.inv_freq, std::size_t(rope_freqs) * sizeof(float),
++                               cudaMemcpyDeviceToDevice, rt->s1));
++    CUDA_CHECK(cudaMemcpyAsync(rt->curve_table_dev, w.curve_table, std::size_t(curve_rows) * curve_dim * sizeof(float),
++                               cudaMemcpyDeviceToDevice, rt->s1));
++    CUDA_CHECK(cudaStreamSynchronize(rt->s1));
++
++    // Release the full VMM weight heap on GPU1 so only the compact second-half slab remains.
++    rt->comp.heap.release();
++    rt->comp.branch_heap.release();
++    rt->comp.weights.inv_freq = rt->inv_freq_dev;
++    rt->comp.weights.curve_table = rt->curve_table_dev;
++
++    CUDA_CHECK(cudaMalloc(&rt->slab, slab_total));
++    rt->slab_bytes = slab_total;
++    CUDA_CHECK(cudaMemcpyAsync(rt->slab, host_buf.get(), slab_total, cudaMemcpyHostToDevice, rt->s1));
++    CUDA_CHECK(cudaStreamSynchronize(rt->s1));
++    host_buf.reset();
++
++    const std::uintptr_t slab_base = reinterpret_cast<std::uintptr_t>(rt->slab);
++    for (int i = split; i < block_count; ++i) {
++      rt->comp.weights.blocks[i] =
++          rebase_block(rt->comp.weights.blocks[i], heap_base + w.block_offset[i], slab_base + slot_off[i]);
++    }
++    rt->comp.mgpu_device2 = -1;  // companion itself runs plain single-device blocks
++    rt->comp.vram_budget = 0;
++  }
++
++  log("mgpu", std::format("layer-split active: gpu0 keeps blocks [0,{}), gpu1 keeps blocks [{},{}) compact slab_mib={:.1f}",
++                        split, split, block_count, double(slab_total) / (1024.0 * 1024.0)));
++
++  model.mgpu_device2 = dev1;
++  model.mgpu_split_block = split;
++  model.mgpu = std::move(rt);
++  (void)stream;
++}
++
++void mgpu_run_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
++                     float sigma, const Modulation& mod, const plan::Settings& attention, cudaStream_t stream,
++                     std::uint64_t skip_block_mask, const void* liteca) {
++  auto rt = model.mgpu;
++  if (!rt) throw std::runtime_error("device2: companion runtime not initialized (model loaded without mgpu)");
++  const int dev0 = rt->device0, dev1 = rt->device1;
++  const int split = rt->split;
++
++  ScopedDev d0_guard(dev0);
++
++  if (request.has_cfg() || !request.text_uncond.empty()) {
++    throw std::runtime_error("device2: CFG / uncond guidance is not supported yet (use cfg=1.0)");
++  }
++  if (!request.control_latent.empty()) {
++    throw std::runtime_error("device2: ControlNet conditioning is not supported yet");
++  }
++  if (skip_block_mask != 0 || liteca != nullptr) {
++    throw std::runtime_error("device2: SLG block skipping and LiteCa are not supported yet");
++  }
++  if (model.ref_lora != nullptr || model.hessian_capture != nullptr) {
++    throw std::runtime_error("device2: ref-LoRA or hessian capture is active");
++  }
++  if (model.heap.mapped() < model.weights.block_offset[split]) {
++    model.heap.set_resident(model.weights.block_offset[split], stream, HostPin::unpinned);
++    gpu::sync_setup(stream);
++  }
++
++  Model& comp = rt->comp;
++  const layout::Layout& layout = *view.layout;
++
++  if (eval_idx == 0 || !rt->tables_ready || rt->prep_rows != std::size_t(layout.rows) ||
++      rt->prep_floats != model.buffers.latents.floats || rt->prep_text_size != request.text.size() ||
++      rt->prep_eval_count != eval_count || rt->prep_layout_addr != static_cast<const void*>(&layout)) {
++    ScopedDev d1_guard(dev1);
++    plan::release_caches(comp.plan);
++    // Reuse GPU0's effective compute mode (qkv_chunk, head_groups, skip_reuse) so measure_dit_scratch
++    // picks identical qkv_chunk/swiglu_chunk/attn_ws on GPU1 instead of default H3Mode{} (qkv_chunk=0).
++    H3Mode mode{};
++    mode.qkv_chunk = model.buffers.qkv_chunk;
++    mode.head_groups = model.buffers.head_groups;
++    mode.stream_branch = false;
++    mode.skip_reuse = model.buffers.skip_reuse;
++    mode.ring_mode = RingMode::none;
++    prepare_mgpu_companion(comp, request, attention, mode, rt->s1);
++    if (mgpu_debug_sync_on()) {
++      mgpu_debug_log_buffers("dual-gpu0", model.buffers);
++      mgpu_debug_log_buffers("dual-gpu1", comp.buffers);
++    }
++    CUDA_CHECK(cudaStreamSynchronize(rt->s1));
++    rt->prep_rows = std::size_t(layout.rows);
++    rt->prep_floats = model.buffers.latents.floats;
++    rt->prep_text_size = request.text.size();
++    rt->prep_eval_count = eval_count;
++    rt->prep_layout_addr = static_cast<const void*>(&layout);
++    rt->tables_ready = true;
++  }
++
++  const std::size_t h_bytes = std::size_t(layout.rows) * hidden * sizeof(__nv_bfloat16);
++  const std::size_t h_elems = std::size_t(layout.rows) * hidden;
++
++  if (eval_idx == 0) mgpu_debug_checkpoint(model.buffers.h, h_elems, dev0, stream, "b0_in");
++
++  // GPU0: blocks [0, split)
++  for (int block = 0; block < split; ++block) {
++    const plan::Position at{
++        .step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
++    run_block(model, model.weights.blocks[block], at, mod, attention, model.buffers.h, stream, &layout);
++    if (model.progress && model.progress->on_block &&
++        (((block + 1) % 5 == 0) || block + 1 == block_count)) {
++      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
++    }
++  }
++
++  if (eval_idx == 0) mgpu_debug_checkpoint(model.buffers.h, h_elems, dev0, stream, "b24_out");
++  CUDA_CHECK(cudaEventRecord(rt->ev0_ready, stream));
++
++  // GPU1: blocks [split, block_count)
++  {
++    ScopedDev d1_guard(dev1);
++    CUDA_CHECK(cudaStreamWaitEvent(rt->s1, rt->ev0_ready, 0));
++    CUDA_CHECK(cudaMemcpyPeerAsync(comp.buffers.h, dev1, model.buffers.h, dev0, h_bytes, rt->s1));
++    if (eval_idx == 0) {
++      mgpu_debug_checkpoint(comp.buffers.h, h_elems, dev1, rt->s1, "b24_out", "b25_in_after_p2p");
++    }
++    for (int block = split; block < block_count; ++block) {
++      const plan::Position at{
++          .step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
++      run_block(comp, comp.weights.blocks[block], at, mod, attention, comp.buffers.h, rt->s1, &layout);
++      if (eval_idx == 0 && block == split) {
++        mgpu_debug_checkpoint(comp.buffers.h, h_elems, dev1, rt->s1, "b25_out", "b25_out_gpu1");
++      }
++      if (model.progress && model.progress->on_block &&
++          (((block + 1) % 5 == 0) || block + 1 == block_count)) {
++        model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, rt->s1);
++      }
++    }
++    if (eval_idx == 0) {
++      mgpu_debug_checkpoint(comp.buffers.h, h_elems, dev1, rt->s1, "b49_out", "b49_out_gpu1");
++    }
++    CUDA_CHECK(cudaEventRecord(rt->ev1_ready, rt->s1));
++  }
++
++  // Back to GPU0: copy h back on stream after waiting for GPU1 completion.
++  CUDA_CHECK(cudaStreamWaitEvent(stream, rt->ev1_ready, 0));
++  CUDA_CHECK(cudaMemcpyPeerAsync(model.buffers.h, dev0, comp.buffers.h, dev1, h_bytes, stream));
++  if (eval_idx == 0) {
++    mgpu_debug_checkpoint(model.buffers.h, h_elems, dev0, stream, "b49_out", "b49_out_returned_gpu0");
++  }
++  if (model.progress && model.progress->on_block) {
++    model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block_count, block_count, stream);
++  }
++  (void)sigma;
++}
++
++void mgpu_run_debug_single(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
++                           const Modulation& mod, const plan::Settings& attention, cudaStream_t stream) {
++  int dev = 0;
++  CUDA_CHECK(cudaGetDevice(&dev));
++  const int split = std::getenv("TELA_SPLIT_BLOCK") ? std::stoi(std::getenv("TELA_SPLIT_BLOCK")) : 25;
++  const layout::Layout& layout = *view.layout;
++  const std::size_t h_elems = std::size_t(layout.rows) * hidden;
++  if (eval_idx == 0) {
++    mgpu_debug_log_buffers("single-gpu0", model.buffers);
++    mgpu_debug_checkpoint(model.buffers.h, h_elems, dev, stream, "b0_in");
++  }
++  for (int block = 0; block < block_count; ++block) {
++    if (eval_idx == 0 && block == split) {
++      mgpu_debug_checkpoint(model.buffers.h, h_elems, dev, stream, "b24_out");
++    }
++    const plan::Position at{
++        .step = eval_idx, .steps = eval_count, .block = block, .blocks = block_count, .layout = &layout.plan};
++    run_block(model, model.weights.blocks[block], at, mod, attention, model.buffers.h, stream, &layout);
++    if (eval_idx == 0 && block == split) {
++      mgpu_debug_checkpoint(model.buffers.h, h_elems, dev, stream, "b25_out");
++    }
++    if (model.progress && model.progress->on_block &&
++        (((block + 1) % 5 == 0) || block + 1 == block_count)) {
++      model.progress->on_block(model.progress->ctx, eval_idx, eval_count, block + 1, block_count, stream);
++    }
++  }
++  if (eval_idx == 0) mgpu_debug_checkpoint(model.buffers.h, h_elems, dev, stream, "b49_out");
++}
++
++}
+--- /dev/null
++++ b/native/src/models/h3/mgpu.h
+@@ -0,0 +1,20 @@
++#pragma once
++
++#include "models/h3/dit.h"
++#include "models/h3/options.h"
++
++namespace tela::model {
++
++void mgpu_load_companion(Model& model, const Options& opts, const lora::Stack& stack,
++                         const W4A4LoadOptions& w4a4, cudaStream_t stream);
++
++void mgpu_run_blocks(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
++                     float sigma, const Modulation& mod, const plan::Settings& attention, cudaStream_t stream,
++                     std::uint64_t skip_block_mask, const void* liteca);
++
++bool mgpu_debug_reference_enabled();
++
++void mgpu_run_debug_single(Model& model, const Request& request, const StepView& view, int eval_idx, int eval_count,
++                           const Modulation& mod, const plan::Settings& attention, cudaStream_t stream);
++
++}

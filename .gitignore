@@ -1,0 +1,4 @@
+bin_bundle/
+tela-tp2-sm75-linux-x86_64.tar.gz
+__pycache__/
+*.pyc
