@@ -86,6 +86,18 @@ Release assets contain the compiled sm75 TP2 binary bundle (`tela-tp2-sm75-linux
 
 This repository intentionally contains **no media assets, no generated videos or images, no reference media, no prompts, no model checkpoints, no host IP addresses, no hardware UUIDs, no account names and no credentials**. Hardware UUIDs and local paths in the deployment scripts are replaced with explicit placeholders (`REPLACE_WITH_GPU0_UUID`, `REPLACE_WITH_GPU1_UUID`, `TELA_TP_ENV`) for the adopter to fill in.
 
+## Credits — 致谢原作者
+
+This build stands entirely on the shoulders of **Sfumato AI (ScrapeGraphAI Inc.)** and the original authors of [sfumato-ai/tela](https://github.com/sfumato-ai/tela). The bare-metal C++20/CUDA engine, the int8 convrot kernels, the H3 pipeline and the overall engineering quality all come from upstream; this repository only contributes an incremental sm75 + TP2 patch and deployment notes for dual RTX 2080 Ti 22GB. If you find tela useful, please give the upstream repository your support and a Star as well.
+
+衷心感谢 **Sfumato AI** 与 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 的原作者团队：没有他们开源这套高质量的 C++20/CUDA 推理引擎，就没有这份双 2080 Ti 的 sm75 / TP2 适配。本仓库只是站在原作之上的增量补丁与使用记录，核心功劳属于原作者。
+
+## A sincere request for a Star — 真诚求个 Star
+
+If this sm75 + TP2 build helps you run MiniMax-H3 on dual RTX 2080 Ti 22GB, I would genuinely appreciate a **Star** on this repository. It makes the project easier for other Turing / sm75 users to discover, and it is the simplest way to tell me that continuing to maintain the patch and share dual-2080-Ti tuning notes is worthwhile. Thank you very much — every Star truly matters.
+
+如果这份适配帮你把双 2080 Ti 跑起来了，恳请你给本仓库点一个 **Star**。这能让更多被 sm80+ 门槛卡住的 2080 Ti 用户搜到它，也是我继续维护补丁、整理双卡调优记录最实在的动力。真心感谢，每一个 Star 都很重要。
+
 ## License
 
 Inherits the upstream tela license — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). TP2 incremental patches are provided under the same terms.
