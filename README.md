@@ -1,6 +1,6 @@
-# tela TP2 — Dual RTX 2080 Ti 22GB (sm75) Tensor-Parallel Build
+# tela TP2 · ComfyUI + Dual RTX 2080 Ti 22GB (Turing sm75) Tensor-Parallel Build
 
-**双 RTX 2080 Ti 22GB · Turing sm75 · TP2 双卡张量并行适配版**
+**双 RTX 2080 Ti Turing 架构 sm75 · TP2 双卡张量并行 + ComfyUI 适配版**
 
 A sm75 (Turing) build of the bare-metal MiniMax-H3 inference engine **tela** with **TP2 tensor parallelism across two RTX 2080 Ti 22GB cards over NVLink**. Upstream release binaries ship only `sm_86 / sm_89 / sm_120` fatbins and no multi-GPU tensor parallel path; this project provides the sm75-compiled binary and the incremental TP2 patch for 2× RTX 2080 Ti 22GB (44 GB aggregate VRAM).
 
